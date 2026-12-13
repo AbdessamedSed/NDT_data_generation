@@ -124,7 +124,10 @@ def get_speed(n):
 
 
 def get_sinr(n):
-    return first(n, "sinr_dl", "sinr", "dl_sinr")
+    value = num(first(n, "sinr_dl", "sinr", "dl_sinr"))
+    if value is None or not (-200.0 < value < 200.0):
+        return None
+    return value
 
 
 def get_thr(n):
@@ -443,7 +446,7 @@ def main():
 
     ap.add_argument("--duration", type=float, default=600.0)
     ap.add_argument("--decision-interval", type=float, default=2.0)
-    ap.add_argument("--fidelity-interval", type=float, default=0.5)
+    ap.add_argument("--fidelity-interval", type=float, default=1.0)
 
     args = ap.parse_args()
 

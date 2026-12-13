@@ -174,7 +174,7 @@ def main():
         "--out", str(out),
         "--duration", str(args.duration),
         "--decision-interval", "2.0",
-        "--fidelity-interval", "0.5",
+        "--fidelity-interval", "1.0",
     ]
 
     print("=" * 72)
