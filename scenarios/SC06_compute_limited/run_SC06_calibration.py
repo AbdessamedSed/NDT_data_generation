@@ -149,7 +149,7 @@ def main():
         "--out",str(out),
         "--duration",str(a.duration),
         "--decision-interval","2",
-        "--fidelity-interval","0.5"
+        "--fidelity-interval","1.0"
     ],"collector.log")
 
     print("[SC06] collection started",flush=True)
@@ -196,7 +196,7 @@ def main():
 
     # Final integrity validation
     expected_decisions = int(a.duration / 2.0)
-    expected_fidelity = int(a.duration / 0.5)
+    expected_fidelity = int(round(a.duration / 1.0))
 
     def count_lines(path):
         try:
@@ -250,7 +250,7 @@ def main():
         "seed":a.seed,
         "duration_s":a.duration,
         "decision_interval_s":2.0,
-        "fidelity_interval_s":0.5,
+        "fidelity_interval_s":1.0,
         "behavior_policy":"balanced_shuffled_21_actions",
         "frequencies_hz":[1,2,5,10,20,30,50],
         "masks":["M","T","MT"],

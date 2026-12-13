@@ -238,6 +238,8 @@ def build_snapshot_attributes(
         "ingress_wall_time": arrival_wall_time,
         "nodes": compact_nodes,
         "flows": compact_flows,
+        "source_sim_time_M": last_source_time_M,
+        "source_sim_time_T": last_source_time_T,
     }
 
 
@@ -252,9 +254,14 @@ def build_snapshot_attributes(
 latest_nodes = []
 latest_flows = []
 
+# Last PT source timestamp actually received for each domain.
+last_source_time_M = None
+last_source_time_T = None
+
 
 def main():
     global latest_nodes, latest_flows
+    global last_source_time_M, last_source_time_T
 
     sock = socket.socket(
         socket.AF_INET,
@@ -302,13 +309,22 @@ def main():
 
             mask = str(packet.get("mask", "MT")).upper()
 
-            # Refresh only the domains selected by the synchronization action.
-            # Non-selected domains retain their latest synchronized state.
+            # Preserve the last synchronized content and its
+            # original PT source time independently per domain.
+            if not isinstance(sim_time, (int, float)):
+                continue
+
             if "M" in mask:
-                latest_nodes = nodes
+                if (last_source_time_M is None or
+                        sim_time >= last_source_time_M):
+                    latest_nodes = nodes
+                    last_source_time_M = sim_time
 
             if "T" in mask:
-                latest_flows = flows
+                if (last_source_time_T is None or
+                        sim_time >= last_source_time_T):
+                    latest_flows = flows
+                    last_source_time_T = sim_time
 
             snapshot_attributes = build_snapshot_attributes(
                 packet,

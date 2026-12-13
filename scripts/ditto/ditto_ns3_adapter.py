@@ -202,6 +202,8 @@ def fetch_atomic_snapshot():
 
     return {
         "t": sim_time,
+        "t_M": attrs.get("source_sim_time_M"),
+        "t_T": attrs.get("source_sim_time_T"),
         "n": attrs.get("nodes", []),
         "f": attrs.get("flows", []),
     }
