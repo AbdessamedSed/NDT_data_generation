@@ -10,7 +10,7 @@
     // DT state observation interval.
     // 50 ms provides 20-Hz DT-state visibility while reducing
     // snapshot I/O overhead during real-time 5G-LENA execution.
-    double g_snapshotInterval = 0.02;
+    double g_snapshotInterval = 0.1;
 std::string g_outputFile = "dt_state.json";
 std::map<std::string, Ptr<Node>> thingIdToNode;
 std::map<uint32_t, UeRadioTable> table_radio_5g;
@@ -142,7 +142,9 @@ void TracePhyStatsUl(uint16_t rnti, uint16_t bwpId, uint32_t nCbs, uint32_t nPas
 void ComputeThroughput(Ptr<NrHelper> nrHelper,
                        NetDeviceContainer ueDevs)
 {
-    const double samplingInterval = g_snapshotInterval;
+    // RLC throughput measurement window: 1 second.
+    // Independent of the 20-ms DT snapshot interval.
+    const double samplingInterval = 1.0;
 
     Ptr<NrBearerStatsCalculator> rlcStats =
         nrHelper->GetRlcStatsCalculator();
@@ -157,7 +159,9 @@ void ComputeThroughput(Ptr<NrHelper> nrHelper,
         return;
     }
 
-    static std::map<uint64_t, uint64_t> lastDlRxBytes;
+    // Cumulative RLC throughput, matching Simu5G's
+    // totalRcvdBytes_ / elapsedSimulationTime.
+    const double elapsedSeconds = Simulator::Now().GetSeconds();
 
     for (uint32_t i = 0; i < ueDevs.GetN(); ++i)
     {
@@ -172,38 +176,20 @@ void ComputeThroughput(Ptr<NrHelper> nrHelper,
         const uint64_t imsi = ueDev->GetImsi();
         const uint32_t nodeId = ueDev->GetNode()->GetId();
 
-        // Sum RLC DL bytes over the possible logical channels.
-        // This avoids assuming a hard-coded LCID for the active bearer.
-        uint64_t currentDlRxBytes = 0;
+        uint64_t cumulativeDlRxBytes = 0;
 
         for (uint8_t lcid = 1; lcid <= 10; ++lcid)
         {
-            currentDlRxBytes +=
+            cumulativeDlRxBytes +=
                 rlcStats->GetDlRxData(imsi, lcid);
         }
 
-        auto previous = lastDlRxBytes.find(imsi);
-
-        if (previous != lastDlRxBytes.end())
+        if (elapsedSeconds > 0.0)
         {
-            uint64_t deltaBytes = 0;
-
-            if (currentDlRxBytes >= previous->second)
-            {
-                deltaBytes =
-                    currentDlRxBytes - previous->second;
-            }
-
-            // Actual RLC downlink throughput in Bytes/s.
-            const double rlcThroughputBytesPerSec =
-                static_cast<double>(deltaBytes) /
-                samplingInterval;
-
             table_radio_5g[nodeId].rlcThroughputDl =
-                rlcThroughputBytesPerSec;
+                static_cast<double>(cumulativeDlRxBytes) /
+                elapsedSeconds;
         }
-
-        lastDlRxBytes[imsi] = currentDlRxBytes;
     }
 
     Simulator::Schedule(

@@ -7,6 +7,8 @@ add_executable(FiveG_digital_twin
    FiveG_digital_twin.cc
    metrics-calc.cc 
    debug-functions.cc 
+   ndt-traffic.cc
+   ndt-dt-core.cc
    
 )
 
