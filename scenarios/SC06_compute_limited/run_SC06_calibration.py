@@ -194,6 +194,21 @@ def main():
             out/"raw/dt_state_history.jsonl"
         )
 
+    # NDT correction patch: raw histories for the offline transition builder and the pilot gates
+    for _src, _dst in [(HOME/"ns-3-dev/dt_state_history.jsonl", "raw/dt_state_history.jsonl"),
+                       (HOME/"ns-3-dev/dt_events.log", "raw/dt_events.log"),
+                       (HOME/"ns-3-dev/dt_received.jsonl", "raw/dt_received.jsonl"),
+                       (ROOT/"omnet/FiveG_network/simulations/pt_traffic_events.csv", "raw/pt_traffic_events.csv")]:
+        if _src.exists():
+            shutil.copy2(_src, out/_dst)
+    _reg = ROOT/"omnet/FiveG_network/simulations/pt_traffic_regimes.csv"   # only written when regimes are on
+    if _reg.exists():
+        shutil.move(str(_reg), str(out/"raw/pt_traffic_regimes.csv"))      # moved: never reused by a later run
+    # split key for build_ndt_transitions.py: every run of one (scenario, seed) shares one PT trajectory
+    (out/"raw/run_meta.json").write_text(json.dumps({"scenario": SC.name, "seed": a.seed,
+                                                      "link_profile": getattr(a, "link_label", None),
+                                                      "omnet_config": env.get("OMNET_CONFIG") if "env" in dir() else None}))
+
     # Final integrity validation
     expected_decisions = int(a.duration / 2.0)
     expected_fidelity = int(round(a.duration / 1.0))

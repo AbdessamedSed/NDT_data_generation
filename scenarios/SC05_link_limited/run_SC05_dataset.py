@@ -50,9 +50,9 @@ def main():
     ap.add_argument("--link-label", type=str, default="C0")
     a=ap.parse_args()
 
-    out=SC/"results"/f"seed_{a.seed}"
+    out=SC/("results_"+os.environ.get("NDT_RESULTS_TAG", "ndtfix"))/((os.environ.get("NDT_OMNET_CONFIG","")+"_" if os.environ.get("NDT_OMNET_CONFIG") else "")+f"seed_{a.seed}")
     if out.exists():
-        shutil.rmtree(out)
+        raise SystemExit(f"Refusing to overwrite existing run: {out}. Choose a new NDT_RESULTS_TAG.")
     for d in ["raw","observations","fidelity","dataset","summary","logs"]:
         (out/d).mkdir(parents=True,exist_ok=True)
 
@@ -83,7 +83,7 @@ def main():
         "SYNC_MASK":"MT",
         "PT_SAMPLING_INTERVAL":"0.1s",
         "OMNET_INI":str(SC/"config/omnetpp_SC05.ini"),
-        "OMNET_CONFIG":"SC05",
+        "OMNET_CONFIG":os.environ.get("NDT_OMNET_CONFIG","SC05"),
         "CORE_SCENARIO":a.core_scenario,
         "CORE_PROFILE":a.core_profile,
         "NDT_RUN_DIR":str(out),
@@ -192,6 +192,21 @@ def main():
             dt_history,
             out/"raw/dt_state_history.jsonl"
         )
+
+    # NDT correction patch: raw histories for the offline transition builder and the pilot gates
+    for _src, _dst in [(HOME/"ns-3-dev/dt_state_history.jsonl", "raw/dt_state_history.jsonl"),
+                       (HOME/"ns-3-dev/dt_events.log", "raw/dt_events.log"),
+                       (HOME/"ns-3-dev/dt_received.jsonl", "raw/dt_received.jsonl"),
+                       (ROOT/"omnet/FiveG_network/simulations/pt_traffic_events.csv", "raw/pt_traffic_events.csv")]:
+        if _src.exists():
+            shutil.copy2(_src, out/_dst)
+    _reg = ROOT/"omnet/FiveG_network/simulations/pt_traffic_regimes.csv"   # only written when regimes are on
+    if _reg.exists():
+        shutil.move(str(_reg), str(out/"raw/pt_traffic_regimes.csv"))      # moved: never reused by a later run
+    # split key for build_ndt_transitions.py: every run of one (scenario, seed) shares one PT trajectory
+    (out/"raw/run_meta.json").write_text(json.dumps({"scenario": SC.name, "seed": a.seed,
+                                                      "link_profile": getattr(a, "link_label", None),
+                                                      "omnet_config": env.get("OMNET_CONFIG") if "env" in dir() else None}))
 
     # Final integrity validation
     expected_decisions = int(a.duration / 2.0)

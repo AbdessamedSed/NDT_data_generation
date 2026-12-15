@@ -1,334 +1,325 @@
-
-#include <iomanip>
+//
+// DTConnector.cc -- Physical-Twin state exporter (NDT correction patch).
+// See DTConnector.h for the rationale of the changes (D4, D5, D7, D11).
+//
 #include "DTConnector.h"
+
+#include <algorithm>
 #include <chrono>
-#include <inet/common/ModuleAccess.h>
-#include <inet/mobility/contract/IMobility.h>
-#include <simu5g/stack/phy/NrPhyUe.h>
-#include <simu5g/stack/phy/LtePhyUe.h>
-#include <omnetpp/cstringtokenizer.h> 
-#include <simu5g/common/binder/Binder.h>
-#include <simu5g/stack/mac/NrMacUe.h>
-#include <simu5g/stack/mac/LteMacBase.h>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <iomanip>
+#include <sstream>
+
+#include "inet/common/InitStages.h"
+#include "inet/common/Simsignals.h"
+#include "inet/common/packet/Packet.h"
+#include "inet/applications/base/ApplicationPacket_m.h"
+#include "inet/transportlayer/common/L4PortTag_m.h"
+
 #include "simu5g/common/LteCommon.h"
+#include "simu5g/common/binder/Binder.h"
 #include "simu5g/stack/mac/LteMacBase.h"
 #include "simu5g/stack/rlc/um/LteRlcUm.h"
-#include "simu5g/stack/mac/LteMacBase.h"
-#include "simu5g/stack/mac/LteMacEnb.h"
-#include "inet/applications/udpapp/UdpSink.h"
-#include "simu5g/stack/rlc/am/LteRlcAm.h"
-#include <iostream>
-#include <sstream>
-#include <cmath>
-#include <cstdio> 
 
 using namespace omnetpp;
 using namespace inet;
-using namespace simu5g;
 
 namespace src {
 
 Define_Module(DTConnector);
 
-// int DTConnector::numInitStages() const {
-//     return 1; // On garde 2 stages pour que le réseau soit bien prêt
-// }
-
-void DTConnector::initialize()
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+void DTConnector::writeNumber(std::ostream& os, double v)
 {
+    // JSON has no NaN/Inf: unavailable values are exported as null.
+    if (std::isfinite(v))
+        os << v;
+    else
+        os << "null";
+}
 
+std::string DTConnector::jsonEscape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': case '\r': case '\t': out += ' '; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
 
-    // 1. Enregistrement Signaux
+void DTConnector::pruneWindow(std::deque<std::pair<double, long>>& w, double now, double width)
+{
+    while (!w.empty() && w.front().first <= now - width)
+        w.pop_front();
+}
+
+int DTConnector::findNodeIndexByName(const std::string& name) const
+{
+    for (size_t i = 0; i < hostNames.size(); ++i)
+        if (hostNames[i] == name || cleanIds[i] == name)
+            return (int)i;
+    return -1;
+}
+
+// Map any emitting module (phy, channel model, rlc, mac ...) to the host index
+// by walking up the module tree once, then caching the result (no string search
+// per signal, which was O(#hosts) string scans per TTI-level signal before).
+int DTConnector::hostIndexOf(cComponent *source)
+{
+    auto it = moduleIdToHost.find(source->getId());
+    if (it != moduleIdToHost.end())
+        return it->second;
+    int result = -1;
+    cModule *m = dynamic_cast<cModule *>(source);
+    while (m && result < 0) {
+        for (size_t i = 0; i < hostModules.size(); ++i)
+            if (hostModules[i] == m) { result = (int)i; break; }
+        m = m->getParentModule();
+    }
+    moduleIdToHost[source->getId()] = result;
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// initialization
+// ---------------------------------------------------------------------------
+void DTConnector::initialize(int stage)
+{
+    if (stage != inet::NUM_INIT_STAGES - 1)
+        return;   // run once, after Simu5G/INET finished their own init stages
+
+    exportInterval = par("exportInterval");
+    historyEvery = std::max(1, (int)par("historyEvery").intValue());
+    rateWindow = par("rateWindow").doubleValue();
+    writeCsv = par("writeCsv").boolValue();
+    nrOnlySinr = par("nrOnlySinr").boolValue();
+    historyPath = par("historyFile").stdstringValue();
+    latestPath = par("latestFile").stdstringValue();
+    trafficTracePath = par("trafficTraceFile").stdstringValue();
+
     sinrDlSignal = registerSignal("rcvdSinrDl");
     sinrUlSignal = registerSignal("rcvdSinrUl");
     measuredSinrDlSignal = registerSignal("measuredSinrDl");
     measuredSinrUlSignal = registerSignal("measuredSinrUl");
-    rcvdSinrD2DSignal = registerSignal("rcvdSinrD2D");
-
-
-    distanceSignal = registerSignal("distance");
     servingCellSignal = registerSignal("servingCell");
-
+    distanceSignal = registerSignal("distance");
     macThrDlSignal = registerSignal("macThroughputDl");
     macThrUlSignal = registerSignal("macThroughputUl");
-    macDelayDlSignal = registerSignal("macDelayDl");
-    macDelayUlSignal = registerSignal("macDelayUl");
-
-    
-    packetLossDlSignal = registerSignal("macPacketLossDl");
-    packetLossUlSignal = registerSignal("macPacketLossUl");
-
-    rlcDelayDl = registerSignal("rlcDelayDl");
-    rlcDelayUl = registerSignal("rlcDelayUl");
-
-    receivedPacketFromUpperLayerSignal = registerSignal("receivedPacketFromUpperLayer");
-    receivedPacketFromLowerLayerSignal = registerSignal("receivedPacketFromLowerLayer");
-    sentPacketToLowerLayerSignal = registerSignal("sentPacketToLowerLayer");
-    sentPacketToUpperLayerSignal = registerSignal("sentPacketToUpperLayer");
-
-    macBufferOverFlowDlSignal = registerSignal("macBufferOverFlowDl");
-    macBufferOverFlowUlSignal = registerSignal("macBufferOverFlowUlS");
-    harqErrorRateDlSignal = registerSignal("harqErrorRateDl");
-    harqErrorRateUlSignal = registerSignal("harqErrorRateUl");
-    harqTxAttemptsDlSignal = registerSignal("harqTxAttemptsDl");
-    harqTxAttemptsUlSignal = registerSignal("harqTxAttemptsUl");
-    avgServedBlocksDlSignal = registerSignal("avgServedBlocksDl");
-    avgServedBlocksUlSignal = registerSignal("avgServedBlocksUl");
-   
-
-    endToEndDelaySignal = registerSignal("endToEndDelay");
-
     rlcThroughputDlSignal = registerSignal("rlcThroughputDl");
-    rlcThroughputUlSignal = registerSignal("rlcThroughputUl");
-    rlcPacketLossDlSignal = registerSignal("rlcPacketLossDl");
-    rlcPacketLossUlSignal = registerSignal("rlcPacketLossUl");
+    sentPacketToUpperLayerSignal = registerSignal("sentPacketToUpperLayer");
+    appPacketSentSignal = inet::packetSentSignal;
+    appPacketReceivedSignal = inet::packetReceivedSignal;
 
-    rlcCellPacketLossDlSignal = registerSignal("rlcCellPacketLossDl");
-    rlcCellPacketLossUlSignal = registerSignal("rlcCellPacketLossUl");
-    rlcCellThroughputDlSignal = registerSignal("rlcCellThroughputDl");
-    rlcCellThroughputUlSignal = registerSignal("rlcCellThroughputUl");
+    binder = dynamic_cast<simu5g::Binder *>(getSimulation()->getSystemModule()->getSubmodule("binder"));
 
+    initNodes();
+    initFlows();
 
-    // 2. Init Paramètres
-    samplingInterval = par("samplingInterval").doubleValue();
+    cModule *sys = getSimulation()->getSystemModule();
+    for (simsignal_t s : {sinrDlSignal, sinrUlSignal, measuredSinrDlSignal, measuredSinrUlSignal,
+                          servingCellSignal, distanceSignal, macThrDlSignal, macThrUlSignal,
+                          rlcThroughputDlSignal, sentPacketToUpperLayerSignal})
+        sys->subscribe(s, this);
+
+    historyFile.open(historyPath, std::ios::trunc);
+    if (!trafficTracePath.empty()) {
+        trafficTrace.open(trafficTracePath, std::ios::trunc);
+        trafficTrace << "ev,t,flow,seq,bytes,delay\n";
+    }
+    if (writeCsv) {
+        csvFile.open(std::string(getFullName()) + "_Links.csv", std::ios::trunc);
+        csvFile << "timestamp,ue,x,y,z,speed,serving_gnb_index,sinr_dl_last,rlc_rx_bytes_cum\n";
+    }
+    {
+        std::ofstream latest(latestPath, std::ios::trunc);
+        latest << "{}\n";
+    }
+
+    // Static run header (first line of the history file): everything the
+    // offline tools need to interpret the counters, no RNG involved.
+    {
+        std::ostringstream h;
+        h << std::setprecision(10);
+        h << "{\"record\": \"header\", \"exporter_version\": \"ndt-fix-1\", "
+          << "\"export_interval_s\": " << exportInterval.dbl() << ", "
+          << "\"rate_window_s\": " << rateWindow << ", "
+          << "\"seed_set\": \"" << jsonEscape(opp_nulltoempty(getEnvir()->getConfig()->getConfigValue("seed-set"))) << "\", "
+          << "\"flows\": [";
+        for (size_t k = 0; k < flows.size(); ++k) {
+            const FlowState& f = flows[k];
+            if (k) h << ", ";
+            h << "{\"flow\": " << k << ", \"app\": \"" << f.appPath << "\", \"type\": \"" << f.type
+              << "\", \"src\": \"" << f.srcName << "\", \"dst\": \"" << f.dstName
+              << "\", \"start_t\": " << f.startTime << ", \"stop_t\": " << f.stopTime
+              << ", \"interval_expr\": \"" << jsonEscape(f.app->par("sendInterval").str())
+              << "\", \"size_expr\": \"" << jsonEscape(f.app->par("messageLength").str()) << "\"}";
+        }
+        h << "], \"unattributable_flows\": " << (nameToFlow.size() < flows.size() ? "\"by-port-or-unique-dst\"" : "null") << "}";
+        historyFile << h.str() << "\n";
+        historyFile.flush();
+    }
+
+    // Bit-exact, action-independent trajectories require the export grid to be a
+    // multiple of every mobility update interval (no extra off-grid moveAndUpdate()).
+    for (size_t i = 0; i < hostModules.size(); ++i) {
+        cModule *mob = getModuleByPath(mobilityModulePaths[i].c_str());
+        if (mob->hasPar("updateInterval")) {
+            simtime_t ui = mob->par("updateInterval");
+            if (ui > SIMTIME_ZERO && exportInterval.raw() % ui.raw() != 0)
+                throw cRuntimeError("DTConnector: exportInterval (%s) must be a multiple of %s.updateInterval (%s)",
+                                    exportInterval.str().c_str(), mob->getFullPath().c_str(), ui.str().c_str());
+        }
+    }
+
+    sampleTimer = new cMessage("dtConnectorExport");
+    // Lowest priority: at equal timestamps, model events (mobility timer, apps,
+    // TTIs) run first and the exporter observes a settled state. The grid is a
+    // pure function of exportInterval (no action-dependent rate file anymore).
+    sampleTimer->setSchedulingPriority(SHRT_MAX);
+    scheduleAt(simTime() + exportInterval, sampleTimer);
+}
+
+void DTConnector::initNodes()
+{
     std::string pathsStr = par("mobilityModulePaths").stdstringValue();
     cStringTokenizer tokenizer(pathsStr.c_str(), ",");
-
-    while (tokenizer.hasMoreTokens()) {
+    while (tokenizer.hasMoreTokens())
         mobilityModulePaths.push_back(tokenizer.nextToken());
-    }
 
-    int n = mobilityModulePaths.size();
-    
-    // Init Vecteurs
-    lastSinrDl.assign(n, 999.0); 
-    lastSinrUl.assign(n, 999.0);
-    lastSinrD2D.assign(n, 999.0);
-
-    lastMacThrDl.assign(n, 0.0);
-    lastMacThrUl.assign(n, 0.0);
-    lastMacDelayDl.assign(n, 0.0);
-    lastMacDelayUl.assign(n, 0.0);
-
-    lastDistance.assign(n, 0.0);
-    lastServingCell.assign(n, 0);
-
-    lastBlerDl.assign(n, 0.0);
-    lastBlerUl.assign(n, 0.0);
-    lastPacketLossDl.assign(n, 0.0);
-    lastPacketLossUl.assign(n, 0.0);
-
-    lastRlcDelayDl.assign(n , 0.0);
-    lastRlcDelayUl.assign(n , 0.0);
-    lastReceivedPacketFromUpperLayer.assign(n, 0.0);
-    lastReceivedPacketFromLowerLayer.assign(n , 0.0);
-    lastSentPacketToLowerLayer.assign(n , 0.0);
-    lastSentPacketToUpperLayer.assign(n , 0.0);
-
-    lastMacBufferOverFlowDl.assign(n , 0.0);
-    lastMacBufferOverFlowUl.assign(n , 0.0);
-    lastHarqErrorRateDl.assign(n , 0.0);
-    lastHarqErrorRateUl.assign(n , 0.0);
-    lastHarqTxAttemptsDl.assign(n , 0.0);
-    lastHarqTxAttemptsUl.assign(n , 0.0);
-    lastAvgServedBlocksDl.assign(n , 0.0);
-    lastAvgServedBlocksUl.assign(n , 0.0);
-
-
-    lastRlcThroughputDl.assign(n , 0.0);
-    lastRlcThroughputUl.assign(n , 0.0);
-    lastRlcPacketLossDl.assign(n , 0.0);
-    lastRlcPacketLossUl.assign(n , 0.0);
-    lastRlcCellPacketLossDl.assign(n , 0.0);
-    lastRlcCellPacketLossUl.assign(n , 0.0);
-    lastRlcCellThroughputDl.assign(n , 0.0);
-    lastRlcCellThroughputUl.assign(n , 0.0);
-
-    lastEndToEndDelay.assign(n , 0.0);
-    
-
-    hostNames.clear();
-    mobilityModules.clear();
-
-    for (int i = 0; i < n; ++i) {
-        cModule *mobModule = getModuleByPath(mobilityModulePaths[i].c_str());
-        if (!mobModule) {
-            EV << "DTConnector: [WARNING] Module " << mobilityModulePaths[i] << " introuvable." << endl;
-            mobilityModules.push_back(nullptr);
-            hostNames.push_back("unknown");
-            continue;
-        }
-        mobilityModules.push_back(check_and_cast<inet::IMobility *>(mobModule));
-        cModule *host = mobModule->getParentModule();
+    const size_t n = mobilityModulePaths.size();
+    for (size_t i = 0; i < n; ++i) {
+        cModule *mob = getModuleByPath(mobilityModulePaths[i].c_str());
+        if (!mob)
+            throw cRuntimeError("DTConnector: mobility module '%s' not found", mobilityModulePaths[i].c_str());
+        cModule *host = mob->getParentModule();
+        mobilityModules.push_back(check_and_cast<inet::IMobility *>(mob));
+        hostModules.push_back(host);
         hostNames.push_back(host->getFullName());
+        std::string clean = host->getFullName();
+        clean.erase(std::remove(clean.begin(), clean.end(), '['), clean.end());
+        clean.erase(std::remove(clean.begin(), clean.end(), ']'), clean.end());
+        cleanIds.push_back(clean);
+        isGnb.push_back(std::string(host->getName()).find("gnb") != std::string::npos);
     }
 
-    // Abonnements aux signaux
+    lastSinrDl.assign(n, NAN);
+    lastMeasuredSinrDl.assign(n, NAN);
+    lastSinrUl.assign(n, NAN);
+    lastMacThrDl.assign(n, NAN);
+    lastMacThrUl.assign(n, NAN);
+    lastDistance.assign(n, NAN);
+    lastRlcThrDlMean.assign(n, NAN);
+    lastServingCell.assign(n, -1);
+    sinrDlLinSum.assign(n, 0.0);
+    measSinrDlLinSum.assign(n, 0.0);
+    sinrDlCnt.assign(n, 0);
+    measSinrDlCnt.assign(n, 0);
+    rlcRxBytesCum.assign(n, 0.0);
+    rlcRxPktsCum.assign(n, 0);
+    ueNrMac.assign(n, nullptr);
+    inboundFlows.assign(n, {});
+}
+
+void DTConnector::initFlows()
+{
+    // Collect every UdpBasicApp-like sender (server apps -> DL, UE apps -> UL/D2D).
+    std::vector<std::pair<cModule *, int>> senders;   // (app, srcHost)
     cModule *sys = getSimulation()->getSystemModule();
-    sys->subscribe(sinrDlSignal, this);
-    sys->subscribe(sinrUlSignal, this);
-    sys->subscribe(measuredSinrDlSignal, this);
-    sys->subscribe(measuredSinrUlSignal, this);
-    sys->subscribe(rcvdSinrD2DSignal, this);
-
-    sys->subscribe(distanceSignal, this);     
-    sys->subscribe(servingCellSignal, this);
-
-    sys->subscribe(macThrDlSignal, this);
-    sys->subscribe(macThrUlSignal, this);
-    sys->subscribe(macDelayDlSignal, this);
-    sys->subscribe(macDelayUlSignal, this);
-
-    // sys->subscribe(blerDlSignal, this);
-    // sys->subscribe(blerUlSignal, this);
-    sys->subscribe(packetLossDlSignal, this);
-    sys->subscribe(packetLossUlSignal, this);
-    
-    sys->subscribe(rlcDelayDl, this);
-    sys->subscribe(rlcDelayUl, this);
-
-    sys->subscribe(receivedPacketFromUpperLayerSignal, this);
-    sys->subscribe(receivedPacketFromLowerLayerSignal, this);
-    sys->subscribe(sentPacketToLowerLayerSignal, this);
-    sys->subscribe(sentPacketToUpperLayerSignal, this);
-
-    sys->subscribe(macBufferOverFlowDlSignal, this);
-    sys->subscribe(macBufferOverFlowUlSignal, this);
-    sys->subscribe(harqErrorRateDlSignal, this);
-    sys->subscribe(harqErrorRateUlSignal, this);
-    sys->subscribe(harqTxAttemptsDlSignal, this);
-    sys->subscribe(harqTxAttemptsUlSignal, this);
-    sys->subscribe(avgServedBlocksDlSignal, this);
-    sys->subscribe(avgServedBlocksUlSignal, this);
- 
-    sys->subscribe(endToEndDelaySignal, this);
-
-    sys->subscribe(rlcThroughputDlSignal, this);
-    sys->subscribe(rlcThroughputUlSignal, this);
-    sys->subscribe(rlcPacketLossDlSignal, this);
-    sys->subscribe(rlcPacketLossUlSignal, this);
-    sys->subscribe(rlcCellPacketLossDlSignal, this);
-    sys->subscribe(rlcCellPacketLossUlSignal, this);
-    sys->subscribe(rlcCellThroughputDlSignal, this);
-    sys->subscribe(rlcCellThroughputUlSignal, this);
-
-    
-
-    // Init CSV
-    csvFile.open(std::string(getFullName()) + "_Links.csv", std::ios::trunc);
-    if (csvFile.is_open()) {
-        csvFile << "timestamp,src,dest,speed_src,speed_dest,"
-            << "posx_src,posy_src,posz_src,posx_dest,posy_dest,posz_dest,"
-            << "traffic_type,packet_size,interval,"
-            << "serving_gnb,distance,"
-            << "sinr_dl,sinr_ul,"
-            << "mac_thr_dl,mac_thr_ul,mac_delay_dl,mac_delay_ul,blerDlSignal,blerUlSignal,packetLossDlSignal,packetLossUlSignal,"
-            // << "bufferOverflowDlSignal,bufferOverflowUlSignal"
-            << "\n";
-    csvFile.flush();
-
+    if (cModule *server = sys->getSubmodule("server")) {
+        int numApps = server->hasPar("numApps") ? server->par("numApps").intValue() : 0;
+        for (int k = 0; k < numApps; ++k)
+            if (cModule *app = server->getSubmodule("app", k))
+                if (app->hasPar("destAddresses") && app->hasPar("sendInterval"))
+                    senders.push_back({app, -1});
     }
-    // Initialize the PT history file used for offline fidelity analysis.
-    {
-        std::ofstream ptHistory(
-            "pt_state.jsonl",
-            std::ios::trunc
-        );
-    }
-
-    // Initialize the constant-size live state file.
-    {
-        std::ofstream latestFile(
-            "network_state_latest.json",
-            std::ios::trunc
-        );
-        if (latestFile.is_open()) {
-            latestFile << "{}\n";
-        }
-    }
-
-
-    // Timer
-    sampleTimer = new cMessage("sampleTimer");
-    scheduleAt(simTime() + samplingInterval, sampleTimer);
-}
-
-// --- Helpers ---
-int DTConnector::findNodeIndexByName(const std::string& name) {
-    for(size_t i=0; i<hostNames.size(); ++i) {
-        if(hostNames[i] == name) return i;
-    }
-    // Recherche partielle pour gérer "ue0" vs "ue[0]"
-    std::string clean = name;
-    size_t b = clean.find("[");
-    if(b != std::string::npos) clean = clean.substr(0, b);
-
-    for(size_t i=0; i<hostNames.size(); ++i) {
-        std::string h = hostNames[i];
-        size_t bh = h.find("[");
-        if(bh != std::string::npos) h = h.substr(0, bh);
-        
-        if (h == clean) {
-            // Si on a un index, vérifions le
-            if (name.find_first_of("0123456789") != std::string::npos) {
-                if (hostNames[i].find(name.substr(name.find_first_of("0123456789"))) != std::string::npos)
-                    return i;
-            } else {
-                return i; // Cas gnb sans index
+    for (size_t i = 0; i < hostModules.size(); ++i) {
+        if (isGnb[i]) continue;
+        cModule *host = hostModules[i];
+        int numApps = host->hasPar("numApps") ? host->par("numApps").intValue() : 0;
+        for (int k = 0; k < numApps; ++k) {
+            cModule *app = host->getSubmodule("app", k);
+            if (!app) continue;
+            if (app->hasPar("destAddresses") && app->hasPar("sendInterval"))
+                senders.push_back({app, (int)i});
+            else if (std::string(app->getNedTypeName()).find("UdpSink") != std::string::npos) {
+                sinkToHost[app->getId()] = (int)i;
+                app->subscribe(appPacketReceivedSignal, this);
             }
         }
     }
-    return -1;
-}
 
-double DTConnector::getSpeed(int index) {
-    if (index < 0 || index >= (int)mobilityModules.size() || !mobilityModules[index]) return 0.0;
-    return mobilityModules[index]->getCurrentVelocity().length();
-}
-
-std::string DTConnector::getServingGnbId(const std::string& nodeName) {
-    cModule* host = getModuleByPath(nodeName.c_str());
-    if (!host) {
-        int idx = findNodeIndexByName(nodeName);
-        if (idx >= 0) host = getModuleByPath(mobilityModulePaths[idx].c_str())->getParentModule();
+    std::map<std::string, int> nameCount;
+    for (auto& [app, srcHost] : senders) {
+        FlowState f;
+        f.app = app;
+        f.appIndex = app->getIndex();
+        f.appPath = std::string(app->getParentModule()->getFullName()) + "." + app->getFullName();
+        f.srcHost = srcHost;
+        f.srcName = srcHost < 0 ? "server" : hostNames[srcHost];
+        // destAddresses / startTime / stopTime / localPort / packetName are NOT volatile:
+        // reading them neither re-evaluates an expression nor consumes random numbers.
+        f.dstName = app->par("destAddresses").stdstringValue();
+        f.dstHost = findNodeIndexByName(f.dstName);
+        f.startTime = app->par("startTime").doubleValue();
+        f.stopTime = app->par("stopTime").doubleValue();
+        f.localPort = app->hasPar("localPort") ? (int)app->par("localPort").intValue() : -1;
+        f.packetName = app->hasPar("packetName") ? app->par("packetName").stdstringValue() : "";
+        if (srcHost < 0) f.type = "DL";
+        else if (f.dstName.find("server") != std::string::npos) f.type = "UL";
+        else f.type = "D2D";
+        nameCount[f.packetName]++;
+        int idx = (int)flows.size();
+        flows.push_back(f);
+        txAppToFlow[app->getId()] = idx;
+        app->subscribe(appPacketSentSignal, this);
     }
-    if (!host) return "unknown";
-
-    cModule* nic = host->getSubmodule("cellularNic");
-    if (!nic) return "unknown";
-
-    cModule* macModule = nullptr;
-    if (nic->getSubmodule("nrMac")) macModule = nic->getSubmodule("nrMac");
-    else if (nic->getSubmodule("mac")) macModule = nic->getSubmodule("mac");
-
-    if (macModule) {
-        auto* macBase = dynamic_cast<simu5g::LteMacBase*>(macModule);
-        if (macBase) return "gnb" + std::to_string((unsigned int)macBase->getMacCellId());
-    }
-    return "unknown";
-}
-
-// --- Traitement Signaux ---
-
-// void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, long value, cObject *details) {
-//     processIncomingSignal(source, signalID, (double)value);
-// }
-
-void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, long value, cObject *details) {
-    std::string srcPath = source->getFullPath();
-    for (size_t i = 0; i < hostNames.size(); ++i) {
-        if (srcPath.find(hostNames[i]) != std::string::npos) {
-            if (signalID == servingCellSignal) {
-                lastServingCell[i] = value;
-            }
-            
+    for (size_t k = 0; k < flows.size(); ++k) {
+        const FlowState& f = flows[k];
+        if (nameCount[f.packetName] == 1)
+            nameToFlow[f.packetName] = (int)k;
+        if (f.dstHost >= 0) {
+            inboundFlows[f.dstHost].push_back((int)k);
+            if (f.localPort >= 0)
+                portToFlow[{f.dstHost, f.localPort}] = (int)k;
         }
     }
+    // UL flows terminate at the server sink(s): attribute them by name/port too.
+    if (cModule *server = sys->getSubmodule("server")) {
+        int numApps = server->hasPar("numApps") ? server->par("numApps").intValue() : 0;
+        for (int k = 0; k < numApps; ++k)
+            if (cModule *app = server->getSubmodule("app", k))
+                if (std::string(app->getNedTypeName()).find("UdpSink") != std::string::npos) {
+                    sinkToHost[app->getId()] = -2;   // server
+                    app->subscribe(appPacketReceivedSignal, this);
+                }
+    }
+}
 
+// ---------------------------------------------------------------------------
+// signal handling
+// ---------------------------------------------------------------------------
+void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, intval_t value, cObject *details)
+{
+    if (signalID == servingCellSignal) {
+        int i = hostIndexOf(source);
+        if (i >= 0) lastServingCell[i] = (long)value;
+        return;
+    }
     processIncomingSignal(source, signalID, (double)value);
 }
 
-void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, double value, cObject *details) {
+void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, double value, cObject *details)
+{
     processIncomingSignal(source, signalID, value);
 }
 
@@ -337,450 +328,301 @@ void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, uintva
     processIncomingSignal(source, signalID, (double)value);
 }
 
-
-
-void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, cObject *obj, cObject *details) {
-    cPacket *pkt = dynamic_cast<cPacket *>(obj);
-    if (pkt == nullptr) return;
-
-    double bytes = (double)pkt->getByteLength(); 
-
-    // On redirige vers notre fonction de traitement en passant la taille du paquet
-    processIncomingSignal(source, signalID, bytes);
-    
-}
-
-void DTConnector::processIncomingSignal(cComponent *source, simsignal_t signalID, double value) 
+void DTConnector::receiveSignal(cComponent *source, simsignal_t signalID, cObject *obj, cObject *details)
 {
-    std::string srcPath = source->getFullPath();
-    for (size_t i = 0; i < hostNames.size(); ++i) {
-        if (srcPath.find(hostNames[i]) != std::string::npos) {
-            
-            // SINR
-            // if (signalID == sinrDlSignal || signalID == measuredSinrDlSignal) lastSinrDl[i] = 10.0 * log10(value);
-            if (signalID == sinrDlSignal) lastSinrDl[i] = value;
-            else if (signalID == sinrUlSignal || signalID == measuredSinrUlSignal) lastSinrUl[i] = value;
-            else if (signalID == rcvdSinrD2DSignal) lastSinrD2D[i] = 10.0 * log10(value);
-
-            else if (signalID == macThrDlSignal) lastMacThrDl[i] = value;
-            else if (signalID == macThrUlSignal) lastMacThrUl[i] = value;
-            else if (signalID == macDelayDlSignal) lastMacDelayDl[i] = value;
-            else if (signalID == macDelayUlSignal) lastMacDelayUl[i] = value;
-
-            else if (signalID == distanceSignal) lastDistance[i] = value; 
-
-            // else if (signalID == blerDlSignal) lastBlerDl[i] = value;
-            // else if (signalID == blerUlSignal) lastBlerUl[i] = value;
-            else if (signalID == packetLossDlSignal) lastPacketLossDl[i] = value;
-            else if (signalID == packetLossUlSignal) lastPacketLossUl[i] = value;
-
-            else if (signalID == rlcDelayDl) lastRlcDelayDl[i] = value;
-            else if (signalID == rlcDelayUl) lastRlcDelayUl[i] = value;
-
-            else if (signalID == receivedPacketFromUpperLayerSignal) lastReceivedPacketFromUpperLayer[i] = value;
-            else if (signalID == receivedPacketFromLowerLayerSignal) lastReceivedPacketFromLowerLayer[i] = value;
-            else if (signalID == sentPacketToLowerLayerSignal) lastSentPacketToLowerLayer[i] = value;
-            else if (signalID == sentPacketToUpperLayerSignal) lastSentPacketToUpperLayer[i] = value;
-
-            else if (signalID == macBufferOverFlowDlSignal) lastMacBufferOverFlowDl[i] = value;
-            else if (signalID == macBufferOverFlowUlSignal) lastMacBufferOverFlowUl[i] = value;
-            
-            else if (signalID == harqErrorRateDlSignal) lastHarqErrorRateDl[i] = value;
-            else if (signalID == harqErrorRateUlSignal) lastHarqErrorRateUl[i] = value;
-            
-            else if (signalID == harqTxAttemptsDlSignal) lastHarqTxAttemptsDl[i] = value;
-            else if (signalID == harqTxAttemptsUlSignal) lastHarqTxAttemptsUl[i] = value;
-
-            
-
-            else if (signalID == endToEndDelaySignal) lastEndToEndDelay[i] = value;
-
-            else if (signalID == rlcThroughputDlSignal) lastRlcThroughputDl[i] = value;
-            else if (signalID == rlcThroughputUlSignal) lastRlcThroughputUl[i] = value;
-            else if (signalID == rlcPacketLossDlSignal) lastRlcPacketLossDl[i] = value;
-            else if (signalID == rlcPacketLossUlSignal) lastRlcPacketLossUl[i] = value;
-            else if (signalID == rlcCellPacketLossDlSignal) lastRlcCellPacketLossDl[i] = value;
-            else if (signalID == rlcCellPacketLossUlSignal) lastRlcCellPacketLossUl[i] = value;
-            else if (signalID == rlcCellThroughputDlSignal) lastRlcCellThroughputDl[i] = value;
-            else if (signalID == rlcCellThroughputUlSignal) lastRlcCellThroughputUl[i] = value;
-
-            
-            else if (signalID == avgServedBlocksDlSignal) lastAvgServedBlocksDl[i] = value;
-            else if (signalID == avgServedBlocksUlSignal) lastAvgServedBlocksUl[i] = value;
-            
+    if (signalID == appPacketSentSignal) {
+        auto it = txAppToFlow.find(source->getId());
+        if (it != txAppToFlow.end()) onFlowTx(it->second, obj);
+        return;
+    }
+    if (signalID == appPacketReceivedSignal) {
+        auto it = sinkToHost.find(source->getId());
+        if (it != sinkToHost.end()) onSinkRx(it->second, obj);
+        return;
+    }
+    if (signalID == sentPacketToUpperLayerSignal) {
+        // RLC SDU (= PDCP PDU) delivered to PDCP by a UE RLC-UM entity: exact
+        // cumulative RLC goodput, independent of the export rate.
+        // NOTE: LteMacBase and LtePdcpBase emit a signal with the same name
+        // (MAC SDUs / PDCP SDUs); without this filter each packet is counted 3x.
+        if (dynamic_cast<simu5g::LteRlcUm *>(source) == nullptr)
             return;
+        cPacket *pkt = dynamic_cast<cPacket *>(obj);
+        int i = hostIndexOf(source);
+        if (pkt && i >= 0 && !isGnb[i]) {
+            rlcRxBytesCum[i] += (double)pkt->getByteLength();
+            rlcRxPktsCum[i] += 1;
         }
+        return;
     }
 }
 
+void DTConnector::processIncomingSignal(cComponent *source, simsignal_t signalID, double value)
+{
+    int i = hostIndexOf(source);
+    if (i < 0)
+        return;
+    if (signalID == sinrDlSignal) {
+        if (nrOnlySinr && std::string(source->getName()).find("nrChannelModel") != 0)
+            return;   // ignore the LTE leg if it exists
+        lastSinrDl[i] = value;
+        sinrDlLinSum[i] += std::pow(10.0, value / 10.0);
+        sinrDlCnt[i] += 1;
+    }
+    else if (signalID == measuredSinrDlSignal) {
+        if (nrOnlySinr && std::string(source->getName()).find("nrChannelModel") != 0)
+            return;
+        lastMeasuredSinrDl[i] = value;
+        measSinrDlLinSum[i] += std::pow(10.0, value / 10.0);
+        measSinrDlCnt[i] += 1;
+    }
+    else if (signalID == sinrUlSignal || signalID == measuredSinrUlSignal) lastSinrUl[i] = value;
+    else if (signalID == macThrDlSignal) lastMacThrDl[i] = value;
+    else if (signalID == macThrUlSignal) lastMacThrUl[i] = value;
+    else if (signalID == distanceSignal) lastDistance[i] = value;
+    else if (signalID == rlcThroughputDlSignal) lastRlcThrDlMean[i] = value;   // Simu5G cumulative mean (diagnostic)
+}
 
+void DTConnector::onFlowTx(int flowIdx, cObject *obj)
+{
+    auto *pkt = dynamic_cast<inet::Packet *>(obj);
+    if (!pkt) return;
+    FlowState& f = flows[flowIdx];
+    const double now = simTime().dbl();
+    const long bytes = (long)pkt->getByteLength();       // UDP payload (= messageLength actually drawn)
+    long seq = f.txPkts;
+    if (auto ap = pkt->peekAtFront<inet::ApplicationPacket>(inet::b(-1), inet::Chunk::PF_ALLOW_NULLPTR))
+        seq = (long)ap->getSequenceNumber();
+    f.txPkts += 1;
+    f.txBytes += (double)bytes;
+    f.lastTxT = now;
+    f.lastTxSize = bytes;
+    f.lastTxSeq = seq;
+    f.txWin.emplace_back(now, bytes);
+    f.txTimeBySeq[seq] = now;
+    if (trafficTrace.is_open())
+        trafficTrace << "T," << std::setprecision(12) << now << "," << flowIdx << "," << seq << "," << bytes << ",\n";
+}
+
+void DTConnector::onSinkRx(int host, cObject *obj)
+{
+    auto *pkt = dynamic_cast<inet::Packet *>(obj);
+    if (!pkt) return;
+    const double now = simTime().dbl();
+    const long bytes = (long)pkt->getByteLength();
+
+    // Flow attribution: unique packet name > (dst, srcPort) > unique inbound flow.
+    int flowIdx = -1;
+    std::string name = pkt->getName();
+    size_t dash = name.rfind('-');
+    if (dash != std::string::npos) {
+        auto it = nameToFlow.find(name.substr(0, dash));
+        if (it != nameToFlow.end()) flowIdx = it->second;
+    }
+    if (flowIdx < 0 && host >= 0) {
+        if (auto portInd = pkt->findTag<inet::L4PortInd>()) {
+            auto it = portToFlow.find({host, portInd->getSrcPort()});
+            if (it != portToFlow.end()) flowIdx = it->second;
+        }
+        if (flowIdx < 0 && inboundFlows[host].size() == 1)
+            flowIdx = inboundFlows[host][0];
+    }
+    if (flowIdx < 0) {
+        unattributedRx++;
+        return;
+    }
+    FlowState& f = flows[flowIdx];
+    long seq = -1;
+    if (auto ap = pkt->peekAtFront<inet::ApplicationPacket>(inet::b(-1), inet::Chunk::PF_ALLOW_NULLPTR))
+        seq = (long)ap->getSequenceNumber();
+    double delay = NAN;
+    auto it = f.txTimeBySeq.find(seq);
+    if (it != f.txTimeBySeq.end()) {
+        delay = now - it->second;
+        f.txTimeBySeq.erase(it);
+    }
+    else if (seq >= 0 && seq <= f.lastRxSeq) {
+        f.rxDup += 1;
+    }
+    f.rxPkts += 1;
+    f.rxBytes += (double)bytes;
+    if (std::isfinite(delay)) f.delaySum += delay;
+    f.lastRxT = now;
+    if (seq > f.lastRxSeq) f.lastRxSeq = seq;
+    f.rxWin.emplace_back(now, bytes);
+    if (trafficTrace.is_open()) {
+        trafficTrace << "R," << std::setprecision(12) << now << "," << flowIdx << "," << seq << "," << bytes << ",";
+        if (std::isfinite(delay)) trafficTrace << delay;
+        trafficTrace << "\n";
+    }
+}
+
+int DTConnector::servingGnbIndex(int ueHost, long& cellIdOut)
+{
+    cellIdOut = -1;
+    if (!ueNrMac[ueHost]) {
+        cModule *nic = hostModules[ueHost]->getSubmodule("cellularNic");
+        cModule *mac = nic ? (nic->getSubmodule("nrMac") ? nic->getSubmodule("nrMac") : nic->getSubmodule("mac")) : nullptr;
+        ueNrMac[ueHost] = dynamic_cast<simu5g::LteMacBase *>(mac);
+    }
+    if (!ueNrMac[ueHost])
+        return -1;
+    unsigned int cellId = (unsigned int)ueNrMac[ueHost]->getMacCellId();
+    cellIdOut = (long)cellId;
+    if (cellId == 0 || !binder)
+        return -1;
+    cModule *gnb = binder->getNodeModule(simu5g::MacNodeId(cellId));
+    if (!gnb)
+        return -1;
+    return gnb->isVector() ? gnb->getIndex() : 0;
+}
+
+// ---------------------------------------------------------------------------
+// export
+// ---------------------------------------------------------------------------
 void DTConnector::handleMessage(cMessage *msg)
 {
-    if (msg == sampleTimer) {
-        exportData();
-
-        double effectiveInterval = samplingInterval;
-
-        std::ifstream rateFile("/tmp/ndt_pt_sampling_hz");
-        if (rateFile.is_open()) {
-            double requestedHz = 10.0;
-            if (rateFile >> requestedHz) {
-                if (requestedHz < 10.0)
-                    requestedHz = 10.0;
-                if (requestedHz > 50.0)
-                    requestedHz = 50.0;
-
-                effectiveInterval = 1.0 / requestedHz;
-            }
-        }
-
-        scheduleAt(simTime() + effectiveInterval, sampleTimer);
-    }
-    else {
+    if (msg != sampleTimer) {
         delete msg;
+        return;
     }
+    exportData();
+    scheduleAt(simTime() + exportInterval, sampleTimer);   // exact fixed-point grid
 }
 
-
-// --- Exportation ---
 void DTConnector::exportData()
 {
-    double now = simTime().dbl();
+    const double now = simTime().dbl();
+    const double wall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 
-    // Build exactly one state snapshot in memory.
-    std::ostringstream snapshot;
+    std::ostringstream s;
+    s << std::fixed << std::setprecision(9);
+    s << "{\"record\": \"state\", \"export_seq\": " << exportCount
+      << ", \"timestamp\": " << now
+      << ", \"generated_wall_time\": " << std::setprecision(6) << wall << std::setprecision(9)
+      << ", \"nodes\": [";
 
-    snapshot << "{\n";
-    snapshot << "  \"timestamp\": " << now << ",\n";
-
-    const double generatedWallTime =
-        std::chrono::duration<double>(
-            std::chrono::system_clock::now().time_since_epoch()
-        ).count();
-
-    snapshot << "  \"generated_wall_time\": "
-             << std::fixed << std::setprecision(6)
-             << generatedWallTime << ",\n";
-    
-    // =======================================================================
-    // PARTIE 2 : JSON - NODES (L'état physique brut de chaque UE)
-    // =======================================================================
-    snapshot << "    \"nodes\": [\n";
-    bool isFirstNode = true;
-
-    for (size_t i = 0; i < hostNames.size(); ++i) {
-        if (!mobilityModules[i]) continue;
-
-        // Gestion propre de la virgule (AVANT l'élément, sauf le premier)
-        if (!isFirstNode) snapshot << ",\n";
-        isFirstNode = false;
-
+    bool first = true;
+    for (size_t i = 0; i < hostModules.size(); ++i) {
+        // Mobility updates on a 10 ms grid; the export grid (20 ms) is a multiple of it,
+        // so this call never adds an off-grid moveAndUpdate() (bit-exact trajectories).
         inet::Coord pos = mobilityModules[i]->getCurrentPosition();
-        double speed = getSpeed(i);
-        
-        // Nettoyage ID : ue[0] -> ue0
-        std::string rawName = hostNames[i];
-        std::string cleanId = rawName;
-        size_t b = cleanId.find("[");
-        if (b != std::string::npos) {
-             cleanId.erase(b, 1); 
-             cleanId.erase(cleanId.find("]"), 1);
+        if (!first) s << ", ";
+        first = false;
+        s << "{\"id\": \"" << cleanIds[i] << "\", ";
+        if (isGnb[i]) {
+            s << "\"type\": \"gnb\", \"gnb_index\": " << hostModules[i]->getIndex()
+              << ", \"x\": " << pos.x << ", \"y\": " << pos.y << ", \"z\": " << pos.z << "}";
+            continue;
         }
-
-        std::string servingGnb = (rawName.find("ue") != std::string::npos) ? getServingGnbId(rawName) : "none";
-
-        snapshot << "      { \"id\": \"" << cleanId << "\", ";
-
-    if (hostNames[i].find("gnb") != std::string::npos) {
-        // C'EST UN GNB : On met les métriques GLOBALES
-        snapshot << "\"type\": \"gnb\", "
-                << "\"x\": " << pos.x << ", \"y\": " << pos.y << ", \"z\": " << pos.z ;
-                //  << "\"cell_loss_dl\": " << lastRlcCellPacketLossDl[i] << ", "
-                //  << "\"cell_loss_ul\": " << lastRlcCellPacketLossUl[i] << ", "
-                //  << "\"cell_thr_dl\": " << lastRlcCellThroughputDl[i] << ", "
-                //  << "\"cell_thr_ul\": " << lastRlcCellThroughputUl[i] << ", "
-                //  << "\"avg_avg_served_block_dl\" : " << lastAvgServedBlocksDl[i] << ", "
-                //  << "\"avg_avg_served_block_ul\" : " << lastAvgServedBlocksUl[i];
-
-    } else {
-        // C'EST UN UE : On met les métriques PHYSIQUES
-        snapshot << "\"type\": \"ue\", "
-                 << "\"serving_gnb\": \"" << servingGnb << "\", "
-                 << "\"x\": " << pos.x
-                 << ", \"y\": " << pos.y
-                 << ", \"z\": " << pos.z << ", "
-                 << "\"speed\": " << speed << ", "
-                 << "\"sinr_dl\": " << lastSinrDl[i];
-                
+        inet::Coord vel = mobilityModules[i]->getCurrentVelocity();
+        long cellId = -1;
+        int gIdx = servingGnbIndex((int)i, cellId);
+        s << "\"type\": \"ue\", \"serving_gnb\": \"" << (gIdx >= 0 ? "gnb" + std::to_string(gIdx) : std::string("none"))
+          << "\", \"serving_gnb_index\": " << gIdx << ", \"serving_cell_id\": " << cellId
+          << ", \"x\": " << pos.x << ", \"y\": " << pos.y << ", \"z\": " << pos.z
+          << ", \"vx\": " << vel.x << ", \"vy\": " << vel.y << ", \"speed\": " << vel.length()
+          << ", \"sinr_dl\": ";
+        writeNumber(s, lastSinrDl[i]);
+        s << ", \"sinr_dl_lin_sum\": " << sinrDlLinSum[i] << ", \"sinr_dl_cnt\": " << sinrDlCnt[i]
+          << ", \"sinr_wb_dl\": ";
+        writeNumber(s, lastMeasuredSinrDl[i]);
+        s << ", \"sinr_wb_dl_lin_sum\": " << measSinrDlLinSum[i] << ", \"sinr_wb_dl_cnt\": " << measSinrDlCnt[i]
+          << ", \"rlc_rx_bytes_cum\": " << rlcRxBytesCum[i] << ", \"rlc_rx_pkts_cum\": " << rlcRxPktsCum[i]
+          << ", \"rlc_sdu_rx_bytes_cum\": " << rlcRxBytesCum[i]
+          << "}";
+        if (csvFile.is_open())
+            csvFile << now << "," << cleanIds[i] << "," << pos.x << "," << pos.y << "," << pos.z << ","
+                    << vel.length() << "," << gIdx << "," << lastSinrDl[i] << "," << rlcRxBytesCum[i] << "\n";
     }
-    snapshot << " }";
+    s << "], \"flows\": [";
 
+    first = true;
+    for (size_t k = 0; k < flows.size(); ++k) {
+        FlowState& f = flows[k];
+        pruneWindow(f.txWin, now, rateWindow);
+        pruneWindow(f.rxWin, now, rateWindow);
+        // bound the delay map: anything older than 30 s is counted as lost
+        if (f.txTimeBySeq.size() > 4096)
+            for (auto it = f.txTimeBySeq.begin(); it != f.txTimeBySeq.end(); )
+                it = (it->second < now - 30.0) ? f.txTimeBySeq.erase(it) : std::next(it);
 
+        const bool active = now >= f.startTime && (f.stopTime < 0.0 || now < f.stopTime);
+        double winTxBytes = 0, winRxBytes = 0;
+        for (auto& e : f.txWin) winTxBytes += (double)e.second;
+        for (auto& e : f.rxWin) winRxBytes += (double)e.second;
+        const double effW = std::min(rateWindow, std::max(1e-9, now - f.startTime));
+        const long winTxPkts = (long)f.txWin.size();
+        double meanSize = winTxPkts > 0 ? winTxBytes / winTxPkts : NAN;
+        double meanIat = NAN;
+        if (winTxPkts >= 2)
+            meanIat = (f.txWin.back().first - f.txWin.front().first) / (double)(winTxPkts - 1);
+        const double txRateBps = active || winTxPkts ? winTxBytes * 8.0 / effW : 0.0;
+        const double rxRateBps = active || !f.rxWin.empty() ? winRxBytes * 8.0 / effW : 0.0;
+
+        if (!first) s << ", ";
+        first = false;
+        s << "{\"flow\": " << k << ", \"app\": \"" << f.appPath << "\", \"type\": \"" << f.type
+          << "\", \"src\": \"" << f.srcName << "\", \"dst\": \"" << f.dstName << "\", \"active\": " << (active ? "true" : "false")
+          << ", \"tx_pkts\": " << f.txPkts << ", \"tx_bytes\": " << f.txBytes
+          << ", \"rx_pkts\": " << f.rxPkts << ", \"rx_bytes\": " << f.rxBytes << ", \"rx_dup\": " << f.rxDup
+          << ", \"delay_sum\": " << f.delaySum
+          << ", \"last_tx_t\": " << f.lastTxT << ", \"last_tx_size\": " << f.lastTxSize << ", \"last_tx_seq\": " << f.lastTxSeq
+          << ", \"last_rx_t\": " << f.lastRxT
+          // Windowed, realized (measured) traffic -- not a fresh draw of the generator:
+          << ", \"win_s\": " << effW << ", \"tx_rate_bps_win\": " << txRateBps << ", \"rx_rate_bps_win\": " << rxRateBps
+          << ", \"win_tx_pkts\": " << winTxPkts << ", \"mean_size_win\": ";
+        writeNumber(s, meanSize);
+        s << ", \"mean_iat_win\": ";
+        writeNumber(s, meanIat);
+        // Declared generator (expression text; reading str() does not evaluate it):
+        s << ", \"interval_expr\": \"" << jsonEscape(f.app->par("sendInterval").str())
+          << "\", \"size_expr\": \"" << jsonEscape(f.app->par("messageLength").str()) << "\""
+          // Backward-compatible fields (now measured, never sampled):
+          << ", \"packet_size\": ";
+        writeNumber(s, std::isfinite(meanSize) ? meanSize : (double)f.lastTxSize);
+        s << ", \"interval\": ";
+        writeNumber(s, meanIat);
+        s << ", \"offered_rate_bps\": " << txRateBps
+          << ", \"rlc_throughput_Bps\": ";
+        writeNumber(s, f.dstHost >= 0 ? lastRlcThrDlMean[f.dstHost] : NAN);
+        s << ", \"rlc_rx_bytes_cum\": ";
+        writeNumber(s, f.dstHost >= 0 && f.type == "DL" ? rlcRxBytesCum[f.dstHost] : NAN);
+        s << "}";
     }
-    snapshot << "\n    ],\n"; 
+    s << "], \"unattributed_rx\": " << unattributedRx << "}";
 
-    // =======================================================================
-    // PARTIE 3 : DÉTECTION DES FLUX ACTIFS (Logique de collecte)
-    // =======================================================================
-    std::vector<FlowInfo> activeFlows;
-
-    // A. Flux DOWNLINK (Server -> gNB -> UE)
-    cModule* sys = getSimulation()->getSystemModule();
-    cModule* server = sys->getSubmodule("server");
-    if (server) {
-        int numApps = server->hasPar("numApps") ? server->par("numApps").intValue() : 0;
-        for (int k = 0; k < numApps; k++) {
-            cModule* app = server->getSubmodule("app", k);
-            if (!app || !app->hasPar("destAddresses")) continue;
-
-            
-            double startTime = app->par("startTime").doubleValue();
-            double stopTime = app->par("stopTime").doubleValue();
-
-            if (now >= startTime && (stopTime < 0.0 || now < stopTime)) {
-                std::string dest = app->par("destAddresses").stdstringValue(); 
-                int dstIdx = findNodeIndexByName(dest);
-                
-                FlowInfo f;
-                f.srcName = "server"; f.dstName = dest;
-                f.type = "DL";
-                f.phySrc = "gnb"; 
-                f.phyDst = dest;
-                f.ueIndex = dstIdx; // Stats mesurées par le récepteur (UE)
-                f.packetSize = app->par("messageLength").intValue();
-                f.interval = app->par("sendInterval").doubleValue();
-                activeFlows.push_back(f);
-            }
-        }
+    const std::string snapshot = s.str();
+    if (historyFile.is_open() && exportCount % historyEvery == 0) {
+        historyFile << snapshot << "\n";
+        historyFile.flush();
     }
-
-    // B. Flux UPLINK & D2D (UE -> ...)
-    for (size_t i = 0; i < hostNames.size(); ++i) {
-        if (hostNames[i].find("gnb") != std::string::npos) continue; 
-        cModule* host = getModuleByPath(mobilityModulePaths[i].c_str())->getParentModule();
-        if(!host) continue;
-
-        int numApps = host->hasPar("numApps") ? host->par("numApps").intValue() : 0;
-        for (int k = 0; k < numApps; k++) {
-            cModule* app = host->getSubmodule("app", k);
-            if (!app || !app->hasPar("destAddresses")) continue;
-
-            double startTime = app->par("startTime").doubleValue();
-            double stopTime = app->par("stopTime").doubleValue();
-
-            if (now >= startTime && (stopTime < 0.0 || now < stopTime)) {
-                std::string dest = app->par("destAddresses").stdstringValue();
-                FlowInfo f;
-                f.srcName = hostNames[i]; f.dstName = dest;
-                f.packetSize = app->par("messageLength").intValue();
-                f.interval = app->par("sendInterval").doubleValue();
-
-                if (dest.find("server") != std::string::npos) {
-                    f.type = "UL";
-                    f.phySrc = hostNames[i]; f.phyDst = "gnb";
-                    f.ueIndex = i; // Stats mesurées par gNB, attribuées à l'émetteur
-                } else {
-                    f.type = "D2D";
-                    f.phySrc = hostNames[i]; f.phyDst = dest;
-                    int dstIdx = findNodeIndexByName(dest);
-                    f.ueIndex = dstIdx; // Stats mesurées par le récepteur D2D
-                }
-                activeFlows.push_back(f);
-            }
-        }
-    }
-
-    // =======================================================================
-    // PARTIE 4 : JSON - FLOWS (Performance des flux)
-    // =======================================================================
-    snapshot << "    \"flows\": [\n";
-    bool isFirstFlow = true;
-
-    for (size_t k = 0; k < activeFlows.size(); ++k) {
-        int ueIdx = activeFlows[k].ueIndex;
-        if (ueIdx < 0) continue;
-
-        if (!isFirstFlow) snapshot << ",\n";
-        isFirstFlow = false;
-        
-        double  thr = 0, delay = 0, bler = 0, loss = 0 , rlcDelay = 0 , rcvUpper = 0 , 
-                rcvLower = 0 , sentLower = 0 , sentUpper = 0, buffOverflow = 0, avgBlocks = 0,
-                harqErr = 0, harqTx = 0 , endToEndDelay = 0 , 
-                rlcThr = 0  , rlcLoss = 0;
-
-        // Application de la philosophie : UL (émetteur) vs DL/D2D (récepteur)
-        if (activeFlows[k].type == "UL") {
-            thr = lastMacThrUl[ueIdx];
-            delay = lastMacDelayUl[ueIdx];
-            bler = lastBlerUl[ueIdx];
-            loss = lastPacketLossUl[ueIdx];
-            rlcDelay = lastRlcDelayUl[ueIdx];
-            buffOverflow = lastMacBufferOverFlowUl[ueIdx];
-            // avgBlocks = lastAvgServedBlocksUl[ueIdx];
-            harqErr = lastHarqErrorRateUl[ueIdx];
-            harqTx = lastHarqTxAttemptsUl[ueIdx];
-            rlcThr = lastRlcThroughputUl[ueIdx];
-            rlcLoss = lastRlcPacketLossUl[ueIdx];
-            endToEndDelay = lastEndToEndDelay[ueIdx];
-        } else {
-            thr = lastMacThrDl[ueIdx];
-            delay = lastMacDelayDl[ueIdx];
-            bler = lastBlerDl[ueIdx];
-            loss = lastPacketLossDl[ueIdx];
-            rlcDelay = lastRlcDelayDl[ueIdx];
-            buffOverflow = lastMacBufferOverFlowDl[ueIdx];
-            // avgBlocks = lastAvgServedBlocksDl[ueIdx];
-            harqErr = lastHarqErrorRateDl[ueIdx];
-            harqTx = lastHarqTxAttemptsDl[ueIdx];
-            rlcThr = lastRlcThroughputDl[ueIdx];
-            rlcLoss = lastRlcPacketLossDl[ueIdx];
-            endToEndDelay = lastEndToEndDelay[ueIdx];
-        }
-
-        rcvUpper = lastReceivedPacketFromUpperLayer[ueIdx];
-        rcvLower = lastReceivedPacketFromLowerLayer[ueIdx];
-        sentLower = lastSentPacketToLowerLayer[ueIdx];
-        sentUpper = lastSentPacketToUpperLayer[ueIdx];
-
-
-        // Offered application traffic rate, not measured network throughput.
-        double offeredRateBps =
-            (activeFlows[k].packetSize * 8.0) / activeFlows[k].interval;
-
-
-        snapshot << "      { "
-             << "\"type\": \"" << activeFlows[k].type << "\", "
-             << "\"src\": \"" << activeFlows[k].srcName << "\", "
-             << "\"dst\": \"" << activeFlows[k].dstName << "\", "
-             << "\"app\": \"" << activeFlows[k].type << "\", " 
-             << "\"packet_size\": " << activeFlows[k].packetSize << ", "
-             << "\"interval\": " << activeFlows[k].interval << ", "
-             << "\"offered_rate_bps\": " << offeredRateBps << ", "
-             << "\"mac_throughput_Bps\": " << thr << ", "
-             << "\"rlc_throughput_Bps\": " << rlcThr
-            //  << "\"delay\": " << delay << ", "
-            //  << "\"bler\": " << bler << ", "
-            //  << "\"packet_loss\": " << loss << ", "
-            //  << "\"rlcDelay\": " << rlcDelay << ", "
-            //  << "\"macBufferOverflow\": " << buffOverflow << ", "
-            // //  << "\"avgServedBlocks\": " << avgBlocks << ", "
-            //  << "\"harqErrorRate\": " << harqErr << ", "
-            //  << "\"harqTxAttempts\": " << harqTx << ", "
-            //  << "\"receivedPacketFromUpperLayer\": " << rcvUpper << ", "
-            //  << "\"receivedPacketFromLowerLayer\": " << rcvLower << ", "
-            //  << "\"sentPacketToLowerLayer\": " << sentLower << ", "
-            //  << "\"sentPacketToUpperLayer\": " << sentUpper << ", "
-            //  << "\"rlcThroughput\" : " << rlcThr << ", " 
-            //  << "\"rlcPacketLoss\" : " << rlcLoss << ", "
-            //  << "\"endToEndDelay\": " << endToEndDelay
-             << " }";
-    }
-
-    // Close the single JSON snapshot.
-    snapshot << "\n  ]\n";
-    snapshot << "}\n";
-
-    // Append this physical-twin snapshot to the historical dataset.
-    // One complete JSON object is stored per line.
+    // Atomic replacement of the live file (readers never see a partial JSON).
     {
-        std::ofstream ptHistory(
-            "pt_state.jsonl",
-            std::ios::app
-        );
-
-        if (ptHistory.is_open()) {
-            std::string oneLine = snapshot.str();
-
-            for (char& c : oneLine) {
-                if (c == '\n' || c == '\r') {
-                    c = ' ';
-                }
-            }
-
-            ptHistory << oneLine << "\n";
+        const std::string tmp = latestPath + ".tmp";
+        std::ofstream latest(tmp, std::ios::trunc);
+        if (latest.is_open()) {
+            latest << snapshot << "\n";
+            latest.close();
+            std::rename(tmp.c_str(), latestPath.c_str());
         }
     }
-
-    // Write to a temporary file first, then atomically replace
-    // the live file. This prevents the Python sender from reading
-    // a partially written JSON document.
-    const char *tmpPath = "network_state_latest.json.tmp";
-    const char *livePath = "network_state_latest.json";
-
-    {
-        std::ofstream latestFile(
-            tmpPath,
-            std::ios::trunc
-        );
-
-        if (latestFile.is_open()) {
-            latestFile << snapshot.str();
-            latestFile.flush();
-            latestFile.close();
-
-            std::rename(tmpPath, livePath);
-        }
-    }
-
-    // =======================================================================
-    // PARTIE 5 : CSV - EXPORTATION DÉTAILLÉE
-    // =======================================================================
-    for (const auto& flow : activeFlows) {
-        int srcIdx = findNodeIndexByName(flow.phySrc);
-        int dstIdx = findNodeIndexByName(flow.phyDst);
-        int ueIdx = flow.ueIndex;
-
-        if (ueIdx < 0) continue;
-
-        inet::Coord srcPos(0,0,0), dstPos(0,0,0);
-        double srcSpeed = 0, dstSpeed = 0;
-
-        if (srcIdx >= 0 && mobilityModules[srcIdx]) {
-            srcPos = mobilityModules[srcIdx]->getCurrentPosition();
-            srcSpeed = getSpeed(srcIdx);
-        } else if (flow.phySrc == "gnb") {
-            int gIdx = findNodeIndexByName("gnb");
-            if (gIdx >= 0 && mobilityModules[gIdx]) srcPos = mobilityModules[gIdx]->getCurrentPosition();
-        }
-
-        if (dstIdx >= 0 && mobilityModules[dstIdx]) {
-            dstPos = mobilityModules[dstIdx]->getCurrentPosition();
-            dstSpeed = getSpeed(dstIdx);
-        }
-
-        csvFile << now << ","
-                << flow.phySrc << "," << flow.phyDst << ","
-                << srcSpeed << "," << dstSpeed << ","
-                << srcPos.x << "," << srcPos.y << "," << srcPos.z << ","
-                << dstPos.x << "," << dstPos.y << "," << dstPos.z << ","
-                << flow.type << ","
-                << flow.packetSize << ","
-                << flow.interval << ","
-                << lastServingCell[ueIdx] << ","
-                << lastDistance[ueIdx] << ","
-                << lastSinrDl[ueIdx] << ","              
-                << lastSinrUl[ueIdx] << ","              
-                // << lastSinrD2D[ueIdx] << ","
-                << lastMacThrDl[ueIdx] << ","
-                << lastMacThrUl[ueIdx] << ","
-                << lastMacDelayDl[ueIdx] << ","
-                << lastMacDelayUl[ueIdx] << ","
-                << lastBlerDl[ueIdx] << ","
-                << lastBlerUl[ueIdx] << ","
-                << lastPacketLossDl[ueIdx] << ","
-                << lastPacketLossUl[ueIdx] << "\n";
-    }
-    csvFile.flush();
+    if (trafficTrace.is_open() && exportCount % 50 == 0)
+        trafficTrace.flush();
+    exportCount++;
 }
 
-
-
-void DTConnector::finish() {
+void DTConnector::finish()
+{
     cancelAndDelete(sampleTimer);
-    if (jsonFile.is_open()) {
-        // jsonFile << "\n]"; 
-        jsonFile.close();
+    sampleTimer = nullptr;
+    for (auto& f : flows) {
+        recordScalar((f.appPath + ".txPkts").c_str(), f.txPkts);
+        recordScalar((f.appPath + ".rxPkts").c_str(), f.rxPkts);
     }
+    recordScalar("unattributedRx", unattributedRx);
+    if (historyFile.is_open()) historyFile.close();
+    if (trafficTrace.is_open()) trafficTrace.close();
     if (csvFile.is_open()) csvFile.close();
 }
 
