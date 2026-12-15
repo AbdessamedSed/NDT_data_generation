@@ -6,6 +6,7 @@
 #include "ns3/csma-module.h"
 #include "ns3/tap-bridge-module.h"
 #include "ns3/nr-module.h"
+#include "ns3/antenna-module.h"
 #include "ns3/point-to-point-module.h"
 #include "ns3/netanim-module.h"
 #include "ns3/applications-module.h"
@@ -29,6 +30,8 @@
 #include "ns3/nr-epc-tft.h"
 #include "debug-functions.h"
 #include "metrics-calc.h"
+#include "ndt-dt-core.h"
+#include "ndt-traffic.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-mac.h"
 #include "ns3/nr-gnb-net-device.h"
@@ -239,19 +242,28 @@ public:
         return;
     }
 
-    m_lastFlowConfig[internalFlowId] = {
-        pSize,
-        flowInt
-    };
-
-    // Vérification de l'existence des noeuds
-    if (thingIdToNode.count(sId) == 0 || thingIdToNode.count(dId) == 0) {
-        // std::cout << "\033[1;31m[FLOW-ERROR]\033[0m Node not found: " << sId << " or " << dId << std::endl;
+    // Do not cache a flow configuration before its nodes exist.
+    // Otherwise an early failed installation blocks all retries.
+    if (thingIdToNode.count(sId) == 0 ||
+        thingIdToNode.count(dId) == 0) {
+        std::cerr << "[FLOW-MISSING-NODE] "
+                  << sId << " -> " << dId << std::endl;
         return;
     }
 
     Ptr<Node> srcNode = thingIdToNode[sId];
     Ptr<Node> dstNode = thingIdToNode[dId];
+
+    m_lastFlowConfig[internalFlowId] = {
+        pSize,
+        flowInt
+    };
+
+    std::cout << "[FLOW-CONFIG] "
+              << internalFlowId
+              << " size=" << pSize
+              << " interval=" << flowInt
+              << std::endl;
 
     // 3. MISE À JOUR si le flux existe déjà
     if (m_flowApps.count(internalFlowId)) {
@@ -352,6 +364,9 @@ size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
 // ===========================================================================
 class DittoControllerApp : public Application {
 public:
+    // Offline sync emulation (virtual time): apply one sync message exactly as the
+    // online receive path does after reassembly.
+    void ApplyJson(const std::string& json) { ProcessJson(json); }
     DittoControllerApp() : m_port(5000) {}
     
     // Setup reste identique
@@ -608,101 +623,54 @@ private:
         CleanupExpiredSnapshots();
     }
 
+    static NdtFamily ParseFamily(const Json::Value& kind, const Json::Value& params, double fallback)
+    {
+        NdtFamily f;
+        if (!kind.isString()) { f.kind = "det"; f.p = {fallback}; return f; }
+        f.kind = kind.asString();
+        f.p.clear();
+        if (params.isArray())
+            for (const auto& v : params) f.p.push_back(v.asDouble());
+        if (f.p.empty()) f.p = {fallback};
+        return f;
+    }
+
     void ProcessJson(std::string jsonStr) {
     Json::Value root;
     Json::CharReaderBuilder builder;
     std::string errors;
     std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-
     if (!reader->parse(jsonStr.c_str(), jsonStr.c_str() + jsonStr.size(), &root, &errors)) return;
+    if (!root.isObject()) return;
+    const double recvWall = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 
-    // Track independently which PT domains were refreshed by this update.
-    if (root.isObject() && root.isMember("t")) {
-        const double sourceTime = root["t"].asDouble();
-
-        const bool refreshMobility =
-            root.isMember("n") &&
-            root["n"].isArray() &&
-            !root["n"].empty();
-
-        const bool refreshTraffic =
-            root.isMember("f") &&
-            root["f"].isArray() &&
-            !root["f"].empty();
-
-        if (refreshMobility) {
-            g_lastPtSourceSimTimeM = sourceTime;
-        }
-
-        if (refreshTraffic) {
-            g_lastPtSourceSimTimeT = sourceTime;
-        }
-
-        // Retained for backward-compatible global diagnostics.
-        g_lastPtSourceSimTime = sourceTime;
-    }
-
-    // --- CAS 1 : C'est un OBJET {"n": ..., "f": ...} ---
-    if (root.isObject()) {
-        // Sécurité : on vérifie isObject() AVANT isMember()
-        if (root.isMember("n") && root["n"].isArray()) {
-            for (const auto& node : root["n"]) {
-                g_handler.UpdateNodeMobility(node["id"].asString(),
-                                            node["x"].asDouble(),
-                                            node["y"].asDouble(),
-                                            node.get("z", 0.0).asDouble(),
-                                            node.get("speed", 0.0).asDouble());
-            }
-        }
-        if (root.isMember("f") && root["f"].isArray()) {
-            for (const auto& flow : root["f"]) {
-                std::string sId = flow["s"].asString();
-                std::string dId = flow["d"].asString();
-                int pSize = flow.get("sz", 1450).asInt();
-                double flowInt = flow.get("i", 0.001).asDouble();
-
-                double offeredRateBps = (pSize * 8.0) / flowInt;
-
-                // std::cout << "\n Thr is : " << thrTheoNs3 << std::endl;
-
-
-                g_handler.UpdateFlowParameters("sync_flow", sId, dId, pSize, flowInt, offeredRateBps);
-
-                
-            }
+    // Mobility domain: positions (zero-order hold) + PT serving gNB index "g" (D7: attach to it).
+    if (root.isMember("n") && root["n"].isArray()) {
+        for (const auto& node : root["n"]) {
+            ndt::g_twin.OnNode(node["id"].asString(), node["x"].asDouble(), node["y"].asDouble(),
+                               node.get("z", 0.0).asDouble(), node.get("speed", 0.0).asDouble(),
+                               node.get("g", -1).asInt());
         }
     }
-    // --- CAS 2 : C'est une LISTE (Format Scapy / Ditto Search) ---
-    else if (root.isArray()) {
-        for (const auto& item : root) {
-            if (!item.isMember("thingId") || !item.isMember("attributes")) continue;
-            
-            std::string tid = item["thingId"].asString();
-            const Json::Value& attr = item["attributes"];
-
-            // Si c'est un UE ou gNB (contient x, y, z)
-            if (attr.isMember("x")) {
-                g_handler.UpdateNodeMobility(tid, 
-                                            attr["x"].asDouble(), 
-                                            attr["y"].asDouble(), 
-                                            attr.get("z", 0.0).asDouble(), 
-                                            attr.get("speed", 0.0).asDouble());
+    // Traffic domain: generator model of the PT's current regime (statistical modelling, D4).
+    // "m": {"it": family, "ip": [...], "st": family, "sp": [...], "ph": phase_s}
+    // Legacy messages without "m" are treated as deterministic size/interval.
+    if (root.isMember("f") && root["f"].isArray()) {
+        for (const auto& flow : root["f"]) {
+            NdtTrafficModel model;
+            if (flow.isMember("m") && flow["m"].isObject()) {
+                const Json::Value& m = flow["m"];
+                model.interval = ParseFamily(m["it"], m["ip"], 0.1);
+                model.size = ParseFamily(m["st"], m["sp"], 1000.0);
+                model.phase = m.get("ph", -1.0).asDouble();
+            } else {
+                model.interval = ParseFamily(Json::Value("det"), Json::Value(Json::arrayValue), flow.get("i", 0.1).asDouble());
+                model.size = ParseFamily(Json::Value("det"), Json::Value(Json::arrayValue), flow.get("sz", 1000).asDouble());
             }
-            // Si c'est un Flow (contient s et d ou src et dst)
-
-            else if (attr.isMember("s") && attr.isMember("d")) {
-
-                std::string sId = attr["s"].asString();
-                std::string dId = attr["d"].asString();
-                int pSize = attr.get("sz", 1450).asInt();
-                double flowInt = attr.get("i", 0.001).asDouble();
-
-                double offeredRateBps = (pSize * 8.0) / flowInt;
-
-                g_handler.UpdateFlowParameters("sync_flow", sId, dId, pSize, flowInt, offeredRateBps);
-            }
+            ndt::g_twin.OnFlow(flow["s"].asString(), flow["d"].asString(), flow.get("k", "").asString(), model);
         }
     }
+    ndt::g_twin.OnMessageApplied(root, recvWall);
 }
 };
 
@@ -956,6 +924,110 @@ void PreParseInitialEntities(std::string filePath, std::vector<std::string>& ueL
 // ===========================================================================
 // 4. MAIN
 // ===========================================================================
+
+// ===========================================================================
+// Stage-A offline replay (NDT correction): drive the DT with the exact PT inputs
+// (positions + serving gNB every 20 ms, every PT packet departure) on the PT clock,
+// without Ditto/CORE/real time. Isolates radio/RLC model mismatch from sync effects.
+// Returns the last PT timestamp (simulation stop time).
+// ===========================================================================
+static void ReplayNode(std::string id, double x, double y, double z, double speed, int g)
+{
+    ndt::g_twin.OnNode(id, x, y, z, speed, g);
+}
+
+// ---------------------------------------------------------------------------
+// Virtual-time sync emulation (D6 fallback architecture and fast dataset mode).
+// Each line: {"apply_t": <DT sim time [s]>, "msg": <sync message as sent by
+// omnet_core_sender_dynamic.py>}.  Messages are applied through the same
+// DittoControllerApp::ProcessJson() path as online, so the DT semantics are
+// identical; only the clock is virtual. Returns the last apply time + 0.5 s.
+// ---------------------------------------------------------------------------
+static Ptr<DittoControllerApp> g_syncEmu;
+double ScheduleSyncTrace(const std::string& path)
+{
+    std::ifstream in(path);
+    NS_ABORT_MSG_IF(!in.is_open(), "syncTrace: cannot open " << path);
+    g_syncEmu = CreateObject<DittoControllerApp>();
+    Json::CharReaderBuilder b;
+    std::unique_ptr<Json::CharReader> r(b.newCharReader());
+    std::string line;
+    double last = 0.0;
+    uint64_t n = 0;
+    Json::StreamWriterBuilder w;
+    w["indentation"] = "";
+    while (std::getline(in, line))
+    {
+        Json::Value v;
+        std::string err;
+        if (line.empty() || !r->parse(line.c_str(), line.c_str() + line.size(), &v, &err)) continue;
+        if (!v.isMember("apply_t") || !v.isMember("msg")) continue;
+        const double t = v["apply_t"].asDouble();
+        const std::string msg = Json::writeString(w, v["msg"]);
+        Simulator::Schedule(Seconds(t), &DittoControllerApp::ApplyJson, g_syncEmu, msg);
+        last = std::max(last, t);
+        ++n;
+    }
+    NS_LOG_UNCOND("[NDT] syncTrace: " << n << " messages scheduled, last at " << last << " s");
+    return last + 0.5;
+}
+
+double ScheduleOfflineReplay(const std::string& dir)
+{
+    std::ifstream state(dir + "/pt_state.jsonl");
+    NS_ABORT_MSG_IF(!state.is_open(), "offlineReplay: cannot open " << dir << "/pt_state.jsonl");
+    Json::CharReaderBuilder builder;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    std::map<int, std::pair<std::string, std::string>> flowEnds;   // flow -> (src, dst)
+    std::map<std::string, std::vector<double>> lastPos;
+    std::string line;
+    double lastT = 0.0;
+    uint64_t scheduled = 0;
+    while (std::getline(state, line)) {
+        Json::Value r;
+        std::string err;
+        if (line.empty() || !reader->parse(line.c_str(), line.c_str() + line.size(), &r, &err)) continue;
+        if (r.get("record", "").asString() == "header") {
+            for (const auto& f : r["flows"])
+                flowEnds[f["flow"].asInt()] = {f["src"].asString(), f["dst"].asString()};
+            continue;
+        }
+        const double t = r["timestamp"].asDouble();
+        lastT = std::max(lastT, t);
+        for (const auto& n : r["nodes"]) {
+            const std::string id = n["id"].asString();
+            std::vector<double> pos = {n["x"].asDouble(), n["y"].asDouble(), n.get("z", 0.0).asDouble(),
+                                       (double)n.get("serving_gnb_index", -1).asInt()};
+            auto it = lastPos.find(id);
+            if (it != lastPos.end() && it->second == pos) continue;   // unchanged: no event
+            lastPos[id] = pos;
+            Simulator::Schedule(Seconds(t), &ReplayNode, id, pos[0], pos[1], pos[2],
+                                n.get("speed", 0.0).asDouble(), (int)pos[3]);
+            scheduled++;
+        }
+    }
+    std::ifstream ev(dir + "/pt_traffic_events.csv");
+    NS_ABORT_MSG_IF(!ev.is_open(), "offlineReplay: cannot open " << dir << "/pt_traffic_events.csv");
+    std::map<int, std::vector<std::pair<double, uint32_t>>> events;
+    std::getline(ev, line);   // header
+    while (std::getline(ev, line)) {
+        if (line.size() < 3 || line[0] != 'T') continue;
+        std::stringstream ss(line);
+        std::string kind, t, flow, seq, bytes;
+        std::getline(ss, kind, ','); std::getline(ss, t, ','); std::getline(ss, flow, ',');
+        std::getline(ss, seq, ','); std::getline(ss, bytes, ',');
+        events[std::stoi(flow)].push_back({std::stod(t), (uint32_t)std::stoul(bytes)});
+    }
+    for (auto& [k, evs] : events) {
+        auto it = flowEnds.find(k);
+        if (it == flowEnds.end()) continue;
+        ndt::g_twin.InstallReplayFlow(it->second.first, it->second.second, evs);
+    }
+    NS_LOG_UNCOND("[NS3] offline replay: " << scheduled << " node updates, " << events.size()
+                  << " flows, PT horizon " << lastT << " s");
+    return lastT + 0.5;
+}
+
 int main(int argc, char *argv[]) {
     // Simulation duration can be selected from the launcher.
     double simTime = 1200.0;
@@ -969,8 +1041,45 @@ int main(int argc, char *argv[]) {
 
     // Independent stochastic realization of the digital twin.
     uint64_t rngRun = 1;
+    // --- NDT correction options (defaults = harmonised with the PT, see doc) ---
+    bool realtime = true;                 // false: DefaultSimulatorImpl (offline replay / profiling)
+    std::string offlineReplay = "";       // run dir with pt_state.jsonl + pt_traffic_events.csv (Stage A)
+    std::string syncTrace = "";           // JSONL {"apply_t": s, "msg": {...}}: virtual-time sync emulation
+    std::string attachPolicy = "pt";      // "pt" (D7 fix) | "closest" (legacy, A/B only)
+    std::string scheduler = "OfdmaMR";    // PT uses MAXCI -> max-rate OFDMA
+    std::string losCondition = "NLOS";    // PT LteRealisticChannelModel: dynamicLos=false -> NLOS
+    bool fastFading = false;              // false: path loss only (PT: **.fading=false)
+    bool shadowing = false;               // PT: **.shadowing=false (independent draws are irreducible)
+    double channelUpdatePeriodMs = 100;   // only with fastFading (D8: 0 ms froze the channel)
+    double gnbTxPowerDbm = 20.0;          // PT eNodeBTxPower
+    double gnbAntennaGainDb = 18.0;       // PT antennGainEnB (Simu5G default)
+    double cableLossDb = 2.0;             // PT cableLoss (Simu5G default)
+    double ueAntennaGainDb = 0.0;         // PT antennaGainUe
+    double ueNoiseFigureDb = 7.0;         // PT ueNoiseFigure (Simu5G default 7 dB)
+    double gnbNoiseFigureDb = 5.0;        // PT bsNoiseFigure
+    double snapshotInterval = 0.05;
+    std::string outDir = ".";
+    bool logReceived = true;
 
     CommandLine cmd(__FILE__);
+    cmd.AddValue("realtime", "Use RealtimeSimulatorImpl (online twin)", realtime);
+    cmd.AddValue("offlineReplay", "Stage-A replay of a PT run directory (implies realtime=false)", offlineReplay);
+    cmd.AddValue("syncTrace", "Apply recorded/emulated sync messages at their arrival times (implies realtime=false)", syncTrace);
+    cmd.AddValue("attachPolicy", "pt | closest", attachPolicy);
+    cmd.AddValue("scheduler", "NrMacScheduler<NAME>, e.g. OfdmaMR, OfdmaPF, TdmaRR", scheduler);
+    cmd.AddValue("losCondition", "LOS | NLOS | Default", losCondition);
+    cmd.AddValue("fastFading", "Enable 3GPP fast fading (phased-array spectrum model)", fastFading);
+    cmd.AddValue("shadowing", "Enable 3GPP shadowing", shadowing);
+    cmd.AddValue("channelUpdatePeriodMs", "ThreeGppChannelModel::UpdatePeriod when fastFading", channelUpdatePeriodMs);
+    cmd.AddValue("gnbTxPowerDbm", "gNB total TX power [dBm]", gnbTxPowerDbm);
+    cmd.AddValue("gnbAntennaGainDb", "gNB antenna gain [dBi] (PT antennGainEnB)", gnbAntennaGainDb);
+    cmd.AddValue("cableLossDb", "gNB cable loss [dB] (PT cableLoss)", cableLossDb);
+    cmd.AddValue("ueAntennaGainDb", "UE antenna gain [dBi]", ueAntennaGainDb);
+    cmd.AddValue("ueNoiseFigureDb", "UE noise figure [dB]", ueNoiseFigureDb);
+    cmd.AddValue("gnbNoiseFigureDb", "gNB noise figure [dB]", gnbNoiseFigureDb);
+    cmd.AddValue("snapshotInterval", "DT observation period [s]", snapshotInterval);
+    cmd.AddValue("outDir", "Directory of dt_state_* outputs", outDir);
+    cmd.AddValue("logReceived", "Log every applied sync message (compact JSONL)", logReceived);
     cmd.AddValue(
         "numUes",
         "Number of UE nodes in the digital twin",
@@ -1035,7 +1144,12 @@ cmd.Parse(argc, argv);
         << nGnbs << " gNB(s)"
     );
 
-    GlobalValue::Bind ("SimulatorImplementationType", StringValue ("ns3::RealtimeSimulatorImpl"));
+    if (!offlineReplay.empty() || !syncTrace.empty())
+        realtime = false;
+    if (realtime) {
+        GlobalValue::Bind("SimulatorImplementationType", StringValue("ns3::RealtimeSimulatorImpl"));
+        Config::SetDefault("ns3::RealtimeSimulatorImpl::SynchronizationMode", StringValue("BestEffort"));
+    }
 
     // --- 2. NODE CREATION ---
     NodeContainer tapNodes, gnbNodes, ueNodes, remoteHost;
@@ -1119,15 +1233,17 @@ cmd.Parse(argc, argv);
     ipv4Control.SetBase("10.1.1.0", "255.255.255.0");
     Ipv4InterfaceContainer csmaIfaces = ipv4Control.Assign(csmaDevs);
 
-    TapBridgeHelper tapBridge;
-    tapBridge.SetAttribute("Mode", StringValue("UseLocal"));
-    tapBridge.SetAttribute("DeviceName", StringValue("thetap"));
-    tapBridge.Install(tapNodes.Get(0), csmaDevs.Get(0));
+    if (offlineReplay.empty() && syncTrace.empty()) {
+        TapBridgeHelper tapBridge;
+        tapBridge.SetAttribute("Mode", StringValue("UseLocal"));
+        tapBridge.SetAttribute("DeviceName", StringValue("thetap"));
+        tapBridge.Install(tapNodes.Get(0), csmaDevs.Get(0));
 
-    Ptr<DittoControllerApp> dittoApp = CreateObject<DittoControllerApp>();
-    dittoApp->Setup(5000, "ns3_received_history.json");
-    tapNodes.Get(1)->AddApplication(dittoApp);
-    dittoApp->SetStartTime(Seconds(0.1));
+        Ptr<DittoControllerApp> dittoApp = CreateObject<DittoControllerApp>();
+        dittoApp->Setup(5000, "ns3_received_history.json");
+        tapNodes.Get(1)->AddApplication(dittoApp);
+        dittoApp->SetStartTime(Seconds(0.1));
+    }
 
 
     /*
@@ -1144,31 +1260,41 @@ cmd.Parse(argc, argv);
     // nrHelper->SetSpectrumPropagationLossModelAttribute("Scenario", StringValue("UMa"));
 
 
-    nrHelper->SetGnbPhyAttribute("TxPower", DoubleValue(20.0));
-    // nrHelper->SetUePhyAttribute("TxPower", DoubleValue(26.0));
+    // ---- Link budget harmonised with the PT (D8). Simu5G applies constant gains:
+    // SINR = Ptx - PL + G_gNB + G_UE - L_cable - (N_thermal + NF). Without the phased-array
+    // spectrum model ns-3 applies no antenna gain, so the net gain is folded into the TX power.
+    const double netGainDb = gnbAntennaGainDb + ueAntennaGainDb - cableLossDb;
+    nrHelper->SetGnbPhyAttribute("TxPower", DoubleValue(fastFading ? gnbTxPowerDbm : gnbTxPowerDbm + netGainDb));
+    // Simu5G uses the same per-RB power whatever the number of scheduled RBs:
+    nrHelper->SetGnbPhyAttribute("PowerAllocationType", EnumValue(NrSpectrumValueHelper::UNIFORM_POWER_ALLOCATION_BW));
+    nrHelper->SetUePhyAttribute("NoiseFigure", DoubleValue(ueNoiseFigureDb));
+    nrHelper->SetGnbPhyAttribute("NoiseFigure", DoubleValue(gnbNoiseFigureDb));
+    nrHelper->SetSchedulerTypeId(TypeId::LookupByName("ns3::NrMacScheduler" + scheduler));
+    // 1x1 arrays: no beamforming gain (PT has none); element gains only used with fastFading
+    nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(1));
+    nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(1));
+    nrHelper->SetGnbAntennaAttribute("AntennaElement",
+        PointerValue(CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(fastFading ? gnbAntennaGainDb - cableLossDb : 0.0))));
+    nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(1));
+    nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(1));
+    nrHelper->SetUeAntennaAttribute("AntennaElement",
+        PointerValue(CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(fastFading ? ueAntennaGainDb : 0.0))));
+    if (fastFading)
+        Config::SetDefault("ns3::ThreeGppChannelModel::UpdatePeriod", TimeValue(MilliSeconds(channelUpdatePeriodMs)));
 
-
-    nrHelper->SetUePhyAttribute("NoiseFigure", DoubleValue(5.0)); 
-    nrHelper->SetGnbPhyAttribute("NoiseFigure", DoubleValue(5.0));
-
-    // Beamforming
-    // Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
-    // bfHelper->SetAttribute("BeamformingPeriodicity", TimeValue(MilliSeconds(1000)));
-
-    // nrHelper->SetBeamformingHelper(bfHelper);
-
-
-
-    // Spectre et Bande passante (3.5 GHz, 100 MHz)
+    // 3.5 GHz, 18 MHz, numerology 0 -> 100 RBs (PT: numBands=100, numerologyIndex=0)
     CcBwpCreator ccBwpCreator;
     CcBwpCreator::SimpleOperationBandConf bandConf(3.5e9, 18e6, 1);
     OperationBandInfo band = ccBwpCreator.CreateOperationBandContiguousCc(bandConf);
     Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
-    channelHelper->ConfigureFactories("UMa", "Default", "ThreeGpp");
-
-    channelHelper->SetAttribute("Scenario", StringValue("UMa"));
-
-    channelHelper->AssignChannelsToBands({band});
+    channelHelper->ConfigureFactories("UMa", losCondition, "ThreeGpp");
+    channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(shadowing));
+    channelHelper->AssignChannelsToBands({band}, fastFading
+        ? (NrChannelHelper::INIT_PROPAGATION | NrChannelHelper::INIT_FADING)
+        : NrChannelHelper::INIT_PROPAGATION);
+    NS_LOG_UNCOND("[NS3] PHY: Ptx=" << (fastFading ? gnbTxPowerDbm : gnbTxPowerDbm + netGainDb) << " dBm, NF_UE=" << ueNoiseFigureDb
+                  << " dB, LOS=" << losCondition << ", fading=" << fastFading << ", shadowing=" << shadowing
+                  << ", scheduler=" << scheduler << ", attach=" << attachPolicy);
 
     // Installation des couches Internet (GNB, UE, RemoteHost)
     InternetStackHelper internet5G;
@@ -1182,22 +1308,23 @@ cmd.Parse(argc, argv);
     
     // IP et Attachement
     epcHelper->AssignUeIpv4Address(NetDeviceContainer(ueDevs));
-    nrHelper->AttachToClosestGnb(ueDevs, gnbDevs);
-
-    // --- 7. BEARER ACTIVATION (Une seule boucle propre) ---
-    for (uint32_t i = 0; i < ueDevs.GetN(); ++i) {
-        Ptr<NrUeNetDevice> nrUeDev = ueDevs.Get(i)->GetObject<NrUeNetDevice>();
-        uint64_t imsi = nrUeDev->GetImsi();
-        epcHelper->ActivateEpsBearer(ueDevs.Get(i), imsi, Create<NrEpcTft>(), 
-                                    NrEpsBearer(NrEpsBearer::NGBR_VIDEO_TCP_DEFAULT));
-    }
-
-    // --- 8. METRICS & TRACES (Connexion finale) ---
-    ConnectSimulationTraces(ueDevs, gnbDevs, ueNodes);
-    
-    Simulator::Schedule(Seconds(2), &ComputeThroughput, nrHelper, ueDevs);
-    // Simulator::Schedule(Seconds(1.2), &ComputeLatency, nrHelper, nGnbs, nUes);
-    Simulator::Schedule(Seconds(3), &ComputeDistance, nrHelper, gnbNodes, nGnbs, nUes);
+    // Enable only the RLC end-to-end statistics used by
+    // ComputeThroughput(), avoiding the complete NR trace set.
+    // Keep RLC counters cumulative during the experiment.
+    // Avoid the default 0.25-second epoch resets.
+    Config::SetDefault(
+        "ns3::NrBearerStatsCalculator::EpochDuration",
+        TimeValue(Seconds(3600.0))
+    );
+    nrHelper->EnableRlcE2eTraces();
+    nrHelper->EnablePdcpE2eTraces();
+    // D7: no attach on placeholder positions. UEs attach to the PT serving gNB when the
+    // first mobility update arrives (ndt::Twin::OnNode); flows start once the DRB exists.
+    // The former extra NGBR bearer had an empty TFT (matched no packet) and was removed.
+    // The former ConnectSimulationTraces/ComputeThroughput/ComputeDistance are replaced by
+    // ndt::Twin measurements (cumulative counters, per-TB SINR, no stdout on the hot path).
+    if (g_debugMode)
+        ConnectSimulationTraces(ueDevs, gnbDevs, ueNodes);
     // Simulator::Schedule(Seconds(1.4), &ComputePacketLoss, nrHelper, nGnbs, nUes);
     // Simulator::Schedule(Seconds(1.5), &ComputeBler, nrHelper, nGnbs, nUes);
 
@@ -1249,15 +1376,25 @@ cmd.Parse(argc, argv);
     // time more closely in nominal scenarios such as SC03.
     //
     // nrHelper->EnableTraces();
-    g_snapshotMgr.Open(g_outputFile);
-    Simulator::Schedule(Seconds(g_snapshotInterval), &SnapshotManager::DoSnapshot, &g_snapshotMgr);
+    ndt::TwinConfig twinCfg;
+    twinCfg.snapshotInterval = snapshotInterval;
+    twinCfg.attachPolicy = attachPolicy;
+    twinCfg.logReceived = logReceived;
+    twinCfg.outDir = outDir;
+    twinCfg.realtime = realtime;
+    ndt::g_twin.Init(nrHelper, ueDevs, gnbDevs, ueNodes, gnbNodes, remoteHost.Get(0), twinCfg);
+    if (!offlineReplay.empty())
+        simTime = std::min(simTime, ScheduleOfflineReplay(offlineReplay));
+    if (!syncTrace.empty())
+        simTime = std::min(simTime, ScheduleSyncTrace(syncTrace));
+    ndt::g_twin.StartSnapshots();
 
     std::cout << "NS3_READY_FOR_DATA" << std::endl; // Le signal magique
     NS_LOG_INFO("Simulation Starting...");
     Simulator::Stop(Seconds(simTime));
     Simulator::Run();
 
-    g_snapshotMgr.Close();
+    ndt::g_twin.CloseFiles();
     Simulator::Destroy();
     return 0;
 }

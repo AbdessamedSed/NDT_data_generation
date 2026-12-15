@@ -1,240 +1,139 @@
 #ifndef __SRC_DTCONNECTOR_H_
 #define __SRC_DTCONNECTOR_H_
 
+//
+// DTConnector -- Physical-Twin (OMNeT++/Simu5G) state exporter.
+//
+// NDT correction patch (D4, D5, D7, D11, D13 support):
+//  * Never reads volatile NED parameters (messageLength, sendInterval): those
+//    reads re-evaluate the expression and consume the shared RNG (D4, D5).
+//    Realized traffic is measured from the UdpBasicApp 'packetSent' and
+//    UdpSink 'packetReceived' signals instead (exact counters, exact event trace).
+//  * Exports on a fixed simulation-time grid (exportInterval, default 20 ms),
+//    with the lowest scheduling priority, independent of the RL action
+//    (the /tmp/ndt_pt_sampling_hz control file is no longer read).
+//  * Exports cumulative counters (bytes, packets, linear-SINR sums) so that any
+//    window can be computed exactly offline by differencing two snapshots.
+//  * Exports the serving gNB as a 0-based gNB index (comparable with the DT).
+//
 #include <omnetpp.h>
 #include <inet/mobility/contract/IMobility.h>
+#include <deque>
 #include <fstream>
-#include <vector>
-#include <string>
 #include <map>
-#include <simu5g/stack/phy/NrPhyUe.h>
-#include <simu5g/stack/mac/NrMacUe.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include "inet/common/ModuleAccess.h"
-
 
 using namespace omnetpp;
 using namespace inet;
+
+namespace simu5g { class Binder; class LteMacBase; }
 
 namespace src {
 
 class DTConnector : public cSimpleModule, public cListener
 {
-
   protected:
-
-  // struct GnbConfig {
-  //       std::string sched;
-  //       double qSize;
-  //       double power;
-  //   };
-  //   std::map<std::string, GnbConfig> gnbConfigs; 
+    // ------------------------------------------------------------ config
+    simtime_t exportInterval;          // fixed export grid (PT simulation time)
+    int historyEvery = 1;              // write every N-th snapshot to the history file
+    double rateWindow = 2.0;           // [s] window of the convenience windowed rates
+    bool writeCsv = false;
+    bool nrOnlySinr = true;            // accept SINR only from NR channel models
+    std::string historyPath;
+    std::string latestPath;
+    std::string trafficTracePath;
 
     cMessage *sampleTimer = nullptr;
-    std::vector<IMobility*> mobilityModules;
-    std::vector<omnetpp::cModule*> phyModules;
-    std::ofstream outputFile;
-    std::vector<std::string> hostNames;
+    long exportCount = 0;
 
-    std::string currentSched;    // Ex: "PF", "MAXCI", "DRR"
-    double currentQSize;         // Ex: 2097152 (2MiB en octets)
-    double currentTxPower;       // Ex: 0.1
+    // ------------------------------------------------------------ nodes
+    std::vector<IMobility *> mobilityModules;
+    std::vector<std::string> mobilityModulePaths;
+    std::vector<std::string> hostNames;     // "ue[3]", "gnb[0]"
+    std::vector<std::string> cleanIds;      // "ue3", "gnb0"
+    std::vector<cModule *> hostModules;
+    std::vector<bool> isGnb;
+    std::vector<simu5g::LteMacBase *> ueNrMac;  // lazily resolved
+    std::unordered_map<int, int> moduleIdToHost; // emitter module id -> host index (-1 none)
+    simu5g::Binder *binder = nullptr;
 
+    // ------------------------------------------------------------ signals
+    simsignal_t sinrDlSignal, sinrUlSignal, measuredSinrDlSignal, measuredSinrUlSignal;
+    simsignal_t servingCellSignal, distanceSignal;
+    simsignal_t macThrDlSignal, macThrUlSignal;
+    simsignal_t rlcThroughputDlSignal;
+    simsignal_t sentPacketToUpperLayerSignal;
+    simsignal_t appPacketSentSignal, appPacketReceivedSignal;
 
-
-    double samplingInterval;
-    std::vector<std::string> mobilityModulePaths; // 
-    int numMobilityModules;
-    
-    
-    omnetpp::simsignal_t sinrDlSignal;
-    omnetpp::simsignal_t sinrUlSignal;
-    omnetpp::simsignal_t measuredSinrDlSignal;
-    omnetpp::simsignal_t measuredSinrUlSignal;
-    omnetpp::simsignal_t rcvdSinrD2DSignal;
-    std::vector<double> lastSinrDl;
-    std::vector<double> lastSinrUl;
-    std::vector<double> lastSinrD2D;
-
-    /*
-      pour le sinr toujours on s'intéresse à la destination pour savoir si le paquet a été bien reçu
-      si uplink => le sinr_up qui est plus important, pcq le gnb écoute le ue src avec cette qualité
-      si downlini => le sinr down est le plus important
-      si sidelink => le sinr side , et le down peut aider à voir si le gnb a un effet sur la connextion D2D
-      mais sinon dans le dernier cas, le sinr up et le sinr down existent toujours
-    ------------------------------------------------------------------------------------------------------------------------------
-    | Type de Flux     |	UE Principal (L'ancre)	   |      SINR_DL	           |     SINR_UL	                 |   SINR_D2D
-    |-------------------------------------------------------------------------------------------------------------------------------
-    |  DL	             |           UE_1              |    Mesuré par UE_1      |  Mesuré par gNB (pour UE_1)   |        -999
-    |  UL	             |           UE_1	             |    Mesuré par UE_1	     |  Mesuré par gNB (pour UE_1)   |	      -999
-    |  D2D	           |           UE_1 (Dest)       |    Mesuré par UE_1	     |  Mesuré par gNB (pour UE_1)	 |   Mesuré par UE_1
-    ------------------------------------------------------------------------------------------------------------------------------
-    */
-
-    simsignal_t distanceSignal;
-    simsignal_t servingCellSignal;
-    std::vector<double> lastDistance;
+    // last values (diagnostics only)
+    std::vector<double> lastSinrDl, lastMeasuredSinrDl, lastSinrUl;
+    std::vector<double> lastMacThrDl, lastMacThrUl, lastDistance, lastRlcThrDlMean;
     std::vector<long> lastServingCell;
 
+    // cumulative accumulators (exact; windows = differences of two snapshots)
+    std::vector<double> sinrDlLinSum, measSinrDlLinSum;
+    std::vector<long> sinrDlCnt, measSinrDlCnt;
+    std::vector<double> rlcRxBytesCum;   // PDCP PDU bytes delivered by the UE RLC to PDCP
+    std::vector<long> rlcRxPktsCum;
 
-    // --- MAC Layer Signals 
-    simsignal_t macThrDlSignal;
-    simsignal_t macThrUlSignal;
-    simsignal_t macDelayDlSignal;
-    simsignal_t macDelayUlSignal;
-    std::vector<double> lastMacThrDl;
-    std::vector<double> lastMacThrUl;
-    std::vector<double> lastMacDelayDl;
-    std::vector<double> lastMacDelayUl;
-
-
-    // simsignal_t blerDlSignal;
-    simsignal_t packetLossDlSignal;
-    simsignal_t bufferOverflowDlSignal;
-
-    simsignal_t blerUlSignal;
-    simsignal_t packetLossUlSignal;
-    simsignal_t bufferOverflowUlSignal;
-
-    simsignal_t rlcDelayDl;
-    simsignal_t rlcDelayUl;
-
-    simsignal_t receivedPacketFromUpperLayerSignal;
-    simsignal_t receivedPacketFromLowerLayerSignal;
-    simsignal_t sentPacketToLowerLayerSignal;
-    simsignal_t sentPacketToUpperLayerSignal;
-
-    simsignal_t macBufferOverFlowDlSignal;
-    simsignal_t macBufferOverFlowUlSignal;
-    simsignal_t harqErrorRateDlSignal;
-    simsignal_t harqErrorRateUlSignal;
-    simsignal_t harqTxAttemptsDlSignal;
-    simsignal_t harqTxAttemptsUlSignal;
-    simsignal_t avgServedBlocksDlSignal;
-    simsignal_t avgServedBlocksUlSignal;
-    simsignal_t cqiDlSignal;
-    simsignal_t cqiUlSignal;    
-    simsignal_t endToEndDelaySignal;
-
-    simsignal_t rlcThroughputDlSignal;
-    simsignal_t rlcThroughputUlSignal;
-    simsignal_t rlcPacketLossDlSignal;
-    simsignal_t rlcPacketLossUlSignal;
-    simsignal_t rlcCellPacketLossDlSignal;
-    simsignal_t rlcCellPacketLossUlSignal;
-    simsignal_t rlcCellThroughputDlSignal;
-    simsignal_t rlcCellThroughputUlSignal;
-
-    std::vector<double> lastRlcThroughputDl;
-    std::vector<double> lastRlcThroughputUl;
-    std::vector<double> lastRlcPacketLossDl;
-    std::vector<double> lastRlcPacketLossUl;
-    std::vector<double> lastRlcCellPacketLossDl;
-    std::vector<double> lastRlcCellPacketLossUl;
-    std::vector<double> lastRlcCellThroughputDl;
-    std::vector<double> lastRlcCellThroughputUl;
-
-    std::vector<double> lastRlcDelayDl;
-    std::vector<double> lastRlcDelayUl;
-
-    std::vector<double> lastReceivedPacketFromUpperLayer;
-    std::vector<double> lastReceivedPacketFromLowerLayer; 
-    std::vector<double> lastSentPacketToLowerLayer;
-    std::vector<double> lastSentPacketToUpperLayer;
-
-
-    std::vector<double> lastBlerDl;
-    std::vector<double> lastBlerUl;
-    std::vector<double> lastPacketLossDl;
-    std::vector<double> lastPacketLossUl;
-    std::vector<double> lastBufferOverflowDl;
-    std::vector<double> lastBufferOverflowUl;
-
-    std::vector<double> lastMacBufferOverFlowDl;
-    std::vector<double> lastMacBufferOverFlowUl;
-    std::vector<double> lastHarqErrorRateDl;
-    std::vector<double> lastHarqErrorRateUl;
-    std::vector<double> lastHarqTxAttemptsDl;
-    std::vector<double> lastHarqTxAttemptsUl;
-    std::vector<double> lastAvgServedBlocksDl;
-    std::vector<double> lastAvgServedBlocksUl;
-    
-
-    std::vector<double> lastEndToEndDelay;
-
-
-    struct FlowInfo {
-        std::string srcName;
-        std::string dstName;
-        std::string type; 
-        std::string phySrc;
-        std::string phyDst;
-        int ueIndex;     // Index de l'UE concerné pour récupérer toutes ses stats
-        int packetSize;
-        double interval;
-
-        double macThrDl;
-        double macTheUl;
-        double macDelayDl;
-        double macDelayUl;
-        double pathLossDl;
-        double pathLossUl;
-        double bufferOverFlowDl;
-        double bufferOverFlowUl;
-        double rlcDelayDl;
-        double rlcDelayUl;
-
-        /*
-         Les données en dessous correspondent à de la couche RLC
-
-        */
-        double receivedPacketFromUpperLayer;
-        double receivedPacketFromLowerLayer;
-        double sentPacketToLowerLayer;
-        double sentPacketToUpperLayer;
-
-        double macBufferOverFlowDl;
-        double macBufferOverFlowUl;
-        double harqErrorRateDl;
-        double harqErrorRateUl;
-        double harqTxAttemptsDl;
-        double harqTxAttemptsUl;
-        
-
-        double endToEndDelay;
-
-
+    // ------------------------------------------------------------ flows
+    struct FlowState {
+        int appIndex = -1;
+        std::string appPath;       // e.g. "server.app[3]"
+        std::string type;          // "DL" | "UL" | "D2D"
+        std::string srcName, dstName;
+        int dstHost = -1;          // receiving host index (UE for DL)
+        int srcHost = -1;          // sending host index (UE for UL/D2D, -1 for server)
+        int localPort = -1;
+        std::string packetName;
+        double startTime = 0, stopTime = -1;
+        long txPkts = 0, rxPkts = 0, rxDup = 0;
+        double txBytes = 0, rxBytes = 0, delaySum = 0;
+        double lastTxT = -1, lastRxT = -1;
+        long lastTxSize = 0, lastTxSeq = -1, lastRxSeq = -1;
+        std::deque<std::pair<double, long>> txWin, rxWin;    // (time, bytes) within rateWindow
+        std::unordered_map<long, double> txTimeBySeq;        // for exact one-way delay
+        cModule *app = nullptr;
     };
+    std::vector<FlowState> flows;
+    std::unordered_map<int, int> txAppToFlow;          // sending app module id -> flow index
+    std::unordered_map<int, int> sinkToHost;           // sink module id -> host index
+    std::map<std::pair<int, int>, int> portToFlow;     // (dstHost, srcPort) -> flow
+    std::map<std::string, int> nameToFlow;             // unique packetName -> flow
+    std::vector<std::vector<int>> inboundFlows;        // per host
+    long unattributedRx = 0;
 
+    std::ofstream historyFile, trafficTrace, csvFile;
 
-    std::ofstream csvFile;
-    std::ofstream jsonFile;
-    bool firstJsonEntry;
-
-
-
-    
-
-  public:
-    // virtual int numInitStages() const override; 
-    virtual void initialize() override;
+  protected:
+    virtual int numInitStages() const override { return inet::NUM_INIT_STAGES; }
+    virtual void initialize(int stage) override;
     virtual void handleMessage(cMessage *msg) override;
     virtual void finish() override;
 
-    virtual void receiveSignal(omnetpp::cComponent *source, omnetpp::simsignal_t signalID, double value, omnetpp::cObject *details) override;
-    virtual void receiveSignal(omnetpp::cComponent *source, omnetpp::simsignal_t signalID, long value, omnetpp::cObject *details) override;
+    void initNodes();
+    void initFlows();
+    int hostIndexOf(cComponent *source);
+    int findNodeIndexByName(const std::string& name) const;
+    int servingGnbIndex(int ueHost, long& cellIdOut);
+
+    void onFlowTx(int flowIdx, cObject *obj);
+    void onSinkRx(int host, cObject *obj);
+    static void pruneWindow(std::deque<std::pair<double, long>>& w, double now, double width);
+    static void writeNumber(std::ostream& os, double v);
+    static std::string jsonEscape(const std::string& s);
+
+    void exportData();
+
+  public:
+    virtual void receiveSignal(cComponent *source, simsignal_t signalID, double value, cObject *details) override;
+    virtual void receiveSignal(cComponent *source, simsignal_t signalID, intval_t value, cObject *details) override;
     virtual void receiveSignal(cComponent *source, simsignal_t signalID, uintval_t value, cObject *details) override;
     virtual void receiveSignal(cComponent *source, simsignal_t signalID, cObject *obj, cObject *details) override;
-
-    
-    int findNodeIndexByName(const std::string& name);
-    double getSpeed(int index);
-    double getSinrForNode(int index, const std::string& type);
-    
     void processIncomingSignal(cComponent *source, simsignal_t signalID, double value);
-    void exportData();
-    void writeJsonSnapshot(double timestamp);
-    std::string getServingGnbId(const std::string& nodeName);
-
 };
 
 } // namespace src

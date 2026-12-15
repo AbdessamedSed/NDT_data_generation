@@ -123,3 +123,43 @@ __pycache__/
 
 # Built binaries
 omnet/FiveG_network/FiveG_network
+.venv/
+
+# NDT generated datasets
+/scenarios/*/results/
+/scenarios/*/results_*/
+/rl_data/
+/rl_models/
+
+# Runtime OMNeT++ files
+/omnet/FiveG_network/FiveG_network
+/omnet/FiveG_network/out/
+/omnet/FiveG_network/simulations/pt_state.jsonl
+/omnet/FiveG_network/simulations/pt_traffic_events.csv
+/omnet/FiveG_network/simulations/network_state_latest.json
+/omnet/FiveG_network/simulations/dtConnector_Links.csv
+/omnet/FiveG_network/simulations/python3
+
+# Generated outputs
+__pycache__/
+*.pyc
+*.log
+*.o
+*.so
+*.vec
+*.sca
+*.vci
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.npy
+.venv/
+
+# Credentials
+.env
+.env.*
+*.htpasswd
+*.pem
+*.key
+

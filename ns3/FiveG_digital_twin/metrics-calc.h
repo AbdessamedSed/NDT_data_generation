@@ -37,7 +37,7 @@ using namespace ns3;
 struct UeRadioTable {
     double dlSinr = -999.0;
     double ulSinr = -999.0;
-    double macThroughputDl = 0.0;
+    double rlcThroughputDl = 0.0;
     double macThroughputUl = 0.0;
     double macDelayDl = 0.0;
     double macDelayUl = 0.0;
@@ -60,7 +60,7 @@ struct FlowInfo {
     double interval;
     Ptr<Node> srcNode;
     Ptr<Node> dstNode;
-    double thr;
+    double offeredRateBps;
 };
 
 extern double g_snapshotInterval;
@@ -87,7 +87,7 @@ void UpdateUlSinrTable(uint64_t rnti, SpectrumValue& sinr, SpectrumValue& interf
 void TracePhyStatsDl(uint32_t nodeId, uint16_t rnti, uint16_t bwpId, uint32_t nCbs, uint32_t nPassedCbs);
 void TracePhyStatsUl(uint16_t rnti, uint16_t bwpId, uint32_t nCbs, uint32_t nPassedCbs);
 void OnRrcStateChange(uint32_t nodeId, uint64_t imsi, uint16_t cellId, uint16_t rnti, NrUeRrc::State oldState, NrUeRrc::State newState);
-void ComputeThroughput(Ptr<NrHelper> nrHelper, uint32_t nGnbs, uint32_t nUes);
+void ComputeThroughput(Ptr<NrHelper> nrHelper, NetDeviceContainer ueDevs);
 void ComputeLatency(Ptr<NrHelper> nrHelper, uint32_t nGnbs, uint32_t nUes);
 void ComputeDistance(Ptr<NrHelper> nrHelper, NodeContainer gnbNodes, uint32_t nGnbs, uint32_t nUes);
 void ComputePacketLoss(Ptr<NrHelper> nrHelper, uint32_t nGnbs, uint32_t nUes);

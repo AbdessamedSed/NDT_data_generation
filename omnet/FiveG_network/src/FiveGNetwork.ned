@@ -19,6 +19,7 @@ import simu5g.nodes.BackgroundCell;
 import inet.common.scenario.ScenarioManager; 
 
 import src.DTConnector;
+import src.TrafficRegimeController;
 
 
 network FiveGNetwork
@@ -80,6 +81,9 @@ network FiveGNetwork
             @display("p=628,411");
         }
 
+        trafficRegimes: src.TrafficRegimeController {
+            @display("p=50,400;is=s");
+        }
         dtConnector: src.DTConnector {
             @display("p=50,300;is=s");
         }
